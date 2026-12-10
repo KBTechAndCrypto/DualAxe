@@ -1,3 +1,4 @@
+#include <inttypes.h>
 #include <sys/time.h>
 #include <limits.h>
 
@@ -25,6 +26,7 @@ static const char *TAG = "create_jobs_task";
 static void generate_work(GlobalState *GLOBAL_STATE, mining_notify *notification, uint64_t extranonce_2, double difficulty);
 static void generate_work_sv2(GlobalState *GLOBAL_STATE, sv2_job_t *job, double difficulty);
 static void generate_work_sv2_ext(GlobalState *GLOBAL_STATE, sv2_ext_job_t *job, double difficulty, uint64_t extranonce_2_counter);
+static void create_jobs_dual_loop(GlobalState *GLOBAL_STATE);
 
 // Free a work item using the correct free function for the protocol it was created under
 static void free_work_item(GlobalState *GLOBAL_STATE, void *work, stratum_protocol_t protocol)
@@ -44,6 +46,10 @@ static void free_work_item(GlobalState *GLOBAL_STATE, void *work, stratum_protoc
 void create_jobs_task(void *pvParameters)
 {
     GlobalState *GLOBAL_STATE = (GlobalState *)pvParameters;
+
+    if (GLOBAL_STATE->SYSTEM_MODULE.dual_pool) {
+        create_jobs_dual_loop(GLOBAL_STATE);  // never returns
+    }
 
     // active_jobs / valid_jobs are allocated and zeroed by SYSTEM_init_system(),
     // before any task that touches them can run.
@@ -216,6 +222,7 @@ static void generate_work(GlobalState *GLOBAL_STATE, mining_notify *notification
     next_job->extranonce2 = strdup(extranonce_2_str);
     next_job->jobid = strdup(notification->job_id);
     next_job->version_mask = GLOBAL_STATE->version_mask;
+    next_job->pool_id = 0;
 
     // Check if ASIC is initialized before trying to send work
     if (!GLOBAL_STATE->ASIC_initalized) {
@@ -293,6 +300,7 @@ static void generate_work_sv2(GlobalState *GLOBAL_STATE, sv2_job_t *sv2_job, dou
     next_job->jobid = strdup(jobid_str);
     next_job->extranonce2 = strdup(""); // unused in SV2 standard
     next_job->version_mask = version_mask;
+    next_job->pool_id = 0;
 
     if (!GLOBAL_STATE->ASIC_initalized) {
         ESP_LOGW(TAG, "ASIC not initialized, skipping SV2 job send");
@@ -399,6 +407,7 @@ static void generate_work_sv2_ext(GlobalState *GLOBAL_STATE, sv2_ext_job_t *ext_
     bin2hex(extranonce_2, extranonce_2_len, en2_hex, sizeof(en2_hex));
     next_job->extranonce2 = strdup(en2_hex);
     next_job->version_mask = version_mask;
+    next_job->pool_id = 0;
 
     if (!GLOBAL_STATE->ASIC_initalized) {
         ESP_LOGW(TAG, "ASIC not initialized, skipping SV2 ext job send");
@@ -409,4 +418,199 @@ static void generate_work_sv2_ext(GlobalState *GLOBAL_STATE, sv2_ext_job_t *ext_
     }
 
     ASIC_send_work(GLOBAL_STATE, next_job);
+}
+
+// ---------------------------------------------------------------------------
+// Dual pool mode
+//
+// Jobs are built alternately for pool A and pool B, weighted by the balance setting.
+// Every job carries its pool_id, so shares go back to the pool they belong to. A pool
+// without usable work (down, no job yet) is skipped and the other pool gets all jobs.
+// ---------------------------------------------------------------------------
+
+static void generate_work_dual(GlobalState *GLOBAL_STATE, int slot, mining_notify *notification,
+                               uint64_t extranonce_2, double difficulty)
+{
+    PoolConn *pc = &GLOBAL_STATE->pool[slot];
+
+    // The stratum task replaces the extranonce on a session change, work on a copy
+    pthread_mutex_lock(&GLOBAL_STATE->pool_lock);
+    char *extranonce = pc->extranonce_str ? strdup(pc->extranonce_str) : NULL;
+    int extranonce_2_len = pc->extranonce_2_len;
+    pthread_mutex_unlock(&GLOBAL_STATE->pool_lock);
+
+    if (extranonce == NULL || extranonce_2_len <= 0 || extranonce_2_len > MAX_EXTRANONCE2_LEN) {
+        ESP_LOGW(TAG, "[pool %c] No valid extranonce yet (len %d), skipping job", 'A' + slot, extranonce_2_len);
+        free(extranonce);
+        return;
+    }
+
+    char extranonce_2_str[MAX_EXTRANONCE2_STR];
+    extranonce_2_generate(extranonce_2, extranonce_2_len, extranonce_2_str);
+
+    uint8_t coinbase_tx_hash[32];
+    calculate_coinbase_tx_hash(notification->coinbase_1, notification->coinbase_2, extranonce, extranonce_2_str, coinbase_tx_hash);
+    free(extranonce);
+
+    uint8_t merkle_root[32];
+    calculate_merkle_root_hash(coinbase_tx_hash, (uint8_t(*)[32])notification->merkle_branches, notification->n_merkle_branches, merkle_root);
+
+    bm_job *next_job = malloc(sizeof(bm_job));
+    if (next_job == NULL) {
+        ESP_LOGE(TAG, "Failed to allocate memory for new job");
+        return;
+    }
+
+    construct_bm_job(notification, merkle_root, GLOBAL_STATE->version_mask, difficulty, next_job);
+
+    next_job->extranonce2 = strdup(extranonce_2_str);
+    next_job->jobid = strdup(notification->job_id);
+    next_job->version_mask = GLOBAL_STATE->version_mask;
+    next_job->pool_id = slot;
+
+    if (!GLOBAL_STATE->ASIC_initalized) {
+        ESP_LOGW(TAG, "ASIC not initialized, skipping job send");
+        free(next_job->jobid);
+        free(next_job->extranonce2);
+        free(next_job);
+        return;
+    }
+
+    ASIC_send_work(GLOBAL_STATE, next_job);
+    SYSTEM_pool_note_job_sent(GLOBAL_STATE, slot);
+}
+
+// Smooth weighted round robin: over any 100 jobs pool A gets exactly `balance` of them,
+// evenly spread (50/50 alternates, 70/30 gives A A B A A B A A B A ...).
+static int dual_pick_pool(int credit[MAX_POOL_SLOTS], const bool ready[MAX_POOL_SLOTS], int balance)
+{
+    if (ready[0] && ready[1]) {
+        credit[0] += balance;
+        credit[1] += 100 - balance;
+        int pick = (credit[0] >= credit[1]) ? 0 : 1;
+        credit[pick] -= 100;
+        return pick;
+    }
+
+    // One pool (or none) can work: it takes everything, and no debt piles up for later
+    credit[0] = 0;
+    credit[1] = 0;
+    return ready[0] ? 0 : (ready[1] ? 1 : -1);
+}
+
+static void create_jobs_dual_loop(GlobalState *GLOBAL_STATE)
+{
+    SystemModule *module = &GLOBAL_STATE->SYSTEM_MODULE;
+    mining_notify *current_work[MAX_POOL_SLOTS] = {NULL, NULL};
+    uint32_t work_epoch[MAX_POOL_SLOTS] = {0, 0};
+    uint64_t extranonce_2[MAX_POOL_SLOTS] = {0, 0};
+    double difficulty[MAX_POOL_SLOTS] = {0, 0};
+    int credit[MAX_POOL_SLOTS] = {0, 0};
+    bool mask_applied = false;
+    uint32_t applied_mask = 0;
+
+    // Stratum tasks wake this task when they queued a job
+    GLOBAL_STATE->create_jobs_task_handle = xTaskGetCurrentTaskHandle();
+
+    int balance = module->pool_balance;
+    if (balance < 1 || balance > 99) balance = 50;
+
+    ESP_LOGI(TAG, "Dual pool mode: balance %d%% pool A / %d%% pool B", balance, 100 - balance);
+    ESP_LOGI(TAG, "ASIC Ready!");
+
+    int64_t next_send_us = esp_timer_get_time();
+
+    while (1) {
+        // Sleep until the next job is due, or until a pool delivers new work
+        int64_t wait_us = next_send_us - esp_timer_get_time();
+        if (wait_us > 0) {
+            TickType_t ticks = pdMS_TO_TICKS((wait_us + 999) / 1000);
+            ulTaskNotifyTake(pdTRUE, ticks > 0 ? ticks : 1);
+        }
+
+        int urgent = -1;  // pool that delivered clean work: send it right away
+
+        for (int slot = 0; slot < MAX_POOL_SLOTS; slot++) {
+            PoolConn *pc = &GLOBAL_STATE->pool[slot];
+
+            if (pc->reset_extranonce2) {
+                pthread_mutex_lock(&GLOBAL_STATE->pool_lock);
+                pc->reset_extranonce2 = false;
+                pthread_mutex_unlock(&GLOBAL_STATE->pool_lock);
+                extranonce_2[slot] = 0;
+            }
+
+            // Work of an ended session is stale
+            if (current_work[slot] != NULL && work_epoch[slot] != pc->epoch) {
+                STRATUM_V1_free_mining_notify(current_work[slot]);
+                current_work[slot] = NULL;
+            }
+
+            // The newest job of a pool wins
+            mining_notify *new_work;
+            while (pc->queue.count > 0 && (new_work = queue_dequeue_timeout(&pc->queue, 0)) != NULL) {
+                if (current_work[slot] != NULL) {
+                    STRATUM_V1_free_mining_notify(current_work[slot]);
+                }
+                current_work[slot] = new_work;
+                extranonce_2[slot] = 0;
+
+                pthread_mutex_lock(&GLOBAL_STATE->pool_lock);
+                work_epoch[slot] = pc->epoch;
+                if (pc->new_difficulty_msg) {
+                    difficulty[slot] = pc->pool_difficulty;
+                    pc->new_difficulty_msg = false;
+                    ESP_LOGI(TAG, "[pool %c] New pool difficulty %.2f", 'A' + slot, difficulty[slot]);
+                }
+                pthread_mutex_unlock(&GLOBAL_STATE->pool_lock);
+
+                ESP_LOGI(TAG, "[pool %c] New Work Dequeued %s", 'A' + slot, new_work->job_id);
+                if (new_work->clean_jobs) {
+                    urgent = slot;
+                }
+            }
+        }
+
+        // The chip has one version mask register for both pools: roll only what every
+        // connected pool allows. Re-apply after the ASIC was power cycled.
+        if (!GLOBAL_STATE->ASIC_initalized) {
+            mask_applied = false;
+        } else {
+            uint32_t wanted;
+            if (SYSTEM_pool_effective_version_mask(GLOBAL_STATE, &wanted) && (!mask_applied || wanted != applied_mask)) {
+                ESP_LOGI(TAG, "Set chip version rolls %i (mask %08lx)", (int)(wanted >> 13), (unsigned long)wanted);
+                ASIC_set_version_mask(GLOBAL_STATE, wanted);
+                GLOBAL_STATE->version_mask = wanted;
+                applied_mask = wanted;
+                mask_applied = true;
+            }
+        }
+
+        // Which pools can be mined right now
+        bool ready[MAX_POOL_SLOTS];
+        for (int slot = 0; slot < MAX_POOL_SLOTS; slot++) {
+            ready[slot] = GLOBAL_STATE->pool[slot].connected && current_work[slot] != NULL;
+        }
+
+        int pick;
+        if (urgent >= 0 && ready[urgent]) {
+            pick = urgent;
+        } else if (esp_timer_get_time() < next_send_us) {
+            continue;  // woken by non clean work: it is sent when the next job is due
+        } else {
+            pick = dual_pick_pool(credit, ready, balance);
+        }
+
+        if (pick < 0) {
+            next_send_us = esp_timer_get_time() + 100 * 1000;
+            continue;
+        }
+
+        // A pool that never announced a difficulty mines at the stratum default of 1
+        double job_difficulty = difficulty[pick] > 0 ? difficulty[pick] : 1.0;
+        generate_work_dual(GLOBAL_STATE, pick, current_work[pick], extranonce_2[pick], job_difficulty);
+        extranonce_2[pick]++;
+
+        next_send_us = esp_timer_get_time() + (int64_t)(ASIC_get_asic_job_frequency_ms(GLOBAL_STATE) * 1000.0);
+    }
 }

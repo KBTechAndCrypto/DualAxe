@@ -10,10 +10,45 @@
         </div>
       }
 
+      @if (dualPoolSupported) {
+        <h2 class="mb-3 text-main">Mining Mode</h2>
+        <div class="flex flex-col mb-4 gap-4">
+          <div class="flex flex-col md:flex-row md:items-center gap-2">
+            <label class="w-full md:w-2/12 font-semibold">
+              <tooltip-text-icon
+                text="Mode"
+                tooltip="Single Pool: only the primary pool is used, the fallback pool takes over if it fails. Dual Pool: work is split between Pool A and Pool B at the same time."
+              />
+            </label>
+            <div class="w-full md:w-10/12 flex gap-2">
+              <button type="button" class="btn text-sm" [class.btn-secondary]="isDual" (click)="setDualPool(0)">Single Pool</button>
+              <button type="button" class="btn text-sm" [class.btn-secondary]="!isDual" (click)="setDualPool(1)">Dual Pool</button>
+            </div>
+          </div>
+
+          @if (isDual) {
+            <div class="flex flex-col md:flex-row md:items-center gap-2">
+              <label for="poolBalance" class="w-full md:w-2/12 font-semibold">
+                <tooltip-text-icon
+                  text="Balance"
+                  tooltip="Share of the work that goes to Pool A. Pool B gets the rest. If one pool fails, the other one takes over completely."
+                />
+              </label>
+              <div class="w-full md:w-10/12 flex items-center gap-3">
+                <span class="whitespace-nowrap text-sm">Pool A <b>{{ poolBalance }}%</b></span>
+                <input id="poolBalance" type="range" min="1" max="99" step="1" formControlName="poolBalance"
+                  class="flex-1 cursor-pointer" aria-label="Pool A share in percent" />
+                <span class="whitespace-nowrap text-sm"><b>{{ 100 - poolBalance }}%</b> Pool B</span>
+              </div>
+            </div>
+          }
+        </div>
+      }
+
       <h2 class="mb-3 text-main">Active Pool Selection</h2>
       <div class="flex flex-col mb-4 gap-4">
         <div class="flex flex-col md:flex-row md:items-center gap-2">
-          <label for="primaryPoolSelect" class="w-full md:w-2/12 font-semibold">Primary Pool</label>
+          <label for="primaryPoolSelect" class="w-full md:w-2/12 font-semibold">{{ isDual ? 'Pool A' : 'Primary Pool' }}</label>
           <div class="w-full md:w-10/12">
             <app-dropdown
               id="primaryPoolSelect"
@@ -23,7 +58,7 @@
           </div>
         </div>
         <div class="flex flex-col md:flex-row md:items-center gap-2">
-          <label for="secondaryPoolSelect" class="w-full md:w-2/12 font-semibold">Fallback Pool</label>
+          <label for="secondaryPoolSelect" class="w-full md:w-2/12 font-semibold">{{ isDual ? 'Pool B' : 'Fallback Pool' }}</label>
           <div class="w-full md:w-10/12">
             <app-dropdown
               id="secondaryPoolSelect"
@@ -47,10 +82,10 @@
                 <!-- Status / Protocol Badges -->
                 <span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-semibold bg-blue-500 text-white">{{ getProtocolLabel(poolControl.get('stratumProtocol')?.value) }}</span>
                 @if (poolControl.get('id')?.value === form.get('primaryPoolIndex')?.value) {
-                  <span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-semibold bg-green-500 text-white">Primary</span>
+                  <span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-semibold bg-green-500 text-white">{{ isDual ? 'Pool A' : 'Primary' }}</span>
                 }
                 @if (poolControl.get('id')?.value === form.get('secondaryPoolIndex')?.value) {
-                  <span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-semibold bg-amber-500 text-white">Fallback</span>
+                  <span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-semibold text-white" [ngClass]="isDual ? 'bg-sky-500' : 'bg-amber-500'">{{ isDual ? 'Pool B' : 'Fallback' }}</span>
                 }
 
                 <!-- Quick Summary when collapsed -->
@@ -253,11 +288,29 @@
                       <label [htmlFor]="'stratumSuggestedDifficulty_' + poolControl.get('id')?.value" class="w-full md:w-2/12 font-medium">
                         <tooltip-text-icon
                           text="Suggested Difficulty"
-                          tooltip="Used to indicate a preference for share difficulty to the pool. Servers are not required to honour this request, even if they support the stratum method. (0 to disable)"
+                          tooltip="Asks the pool for a share difficulty via mining.suggest_difficulty. Pools are not required to honour this request, even if they support the method. (0 to disable)"
                         />
                       </label>
                       <div class="w-full md:w-10/12">
                         <input class="input-text" [id]="'stratumSuggestedDifficulty_' + poolControl.get('id')?.value" formControlName="stratumSuggestedDifficulty" type="number" />
+                        @if (asicDifficulty > 0) {
+                          <small class="block text-secondary mt-1">
+                            This ASIC only reports shares at difficulty <b>{{ asicDifficulty }}</b>, so new pools are pre-filled with that value.
+                            A lower pool difficulty does not produce more shares — the pool just counts each one lower and shows far less than your real hashrate.
+                            Higher values are harmless. 0 sends no request.
+                          </small>
+                          @if (poolControl.get('stratumSuggestedDifficulty')?.value > 0 && poolControl.get('stratumSuggestedDifficulty')?.value < asicDifficulty) {
+                            <small class="block text-yellow-600 mt-1">
+                              Below the ASIC difficulty of {{ asicDifficulty }} — this pool will report your hashrate too low.
+                            </small>
+                          }
+                          <small class="block text-secondary mt-1">
+                            Many pools ignore the request and run their own vardiff. Most of those accept a fixed difficulty in the
+                            <b>password</b> or <b>user</b> field instead, often as <span class="font-mono">d={{ asicDifficulty }}</span>
+                            (also seen as <span class="font-mono">x={{ asicDifficulty }}</span> or <span class="font-mono">diff={{ asicDifficulty }}</span>).
+                            Check your pool's own documentation for the syntax it expects, then verify the value shown as "Difficulty" on the dashboard.
+                          </small>
+                        }
                       </div>
                     </div>
 

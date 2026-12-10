@@ -21,6 +21,9 @@ typedef struct bm_job
     uint8_t midstate2[32];
     uint8_t midstate3[32];
     double pool_diff;
+    // Pool slot this job was built for (0 = pool A, 1 = pool B). Only meaningful in
+    // dual pool mode, where it routes the share to the right pool.
+    uint8_t pool_id;
     char *jobid;
     char *extranonce2;
 } bm_job;

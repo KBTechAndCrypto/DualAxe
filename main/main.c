@@ -15,6 +15,7 @@
 #include "system.h"
 #include "http_server.h"
 #include "protocol_coordinator.h"
+#include "stratum_v1_task.h"
 #include "i2c_bitaxe.h"
 #include "adc.h"
 #include "nvs_config.h"
@@ -242,9 +243,14 @@ void app_main(void)
     }
 
     if (!GLOBAL_STATE.SELF_TEST_MODULE.is_active) {
-        protocol_coordinator_init(&GLOBAL_STATE);
-        if (xTaskCreateWithCaps(protocol_coordinator_task, "protocol coord", 8192, (void *) &GLOBAL_STATE, 5, NULL, MALLOC_CAP_SPIRAM) != pdPASS) {
-            ESP_LOGE(TAG, "Error creating protocol coordinator task");
+        if (GLOBAL_STATE.SYSTEM_MODULE.dual_pool) {
+            // Dual pool mode: one connection task per pool, no coordinator and no fallback
+            stratum_v1_dual_start(&GLOBAL_STATE);
+        } else {
+            protocol_coordinator_init(&GLOBAL_STATE);
+            if (xTaskCreateWithCaps(protocol_coordinator_task, "protocol coord", 8192, (void *) &GLOBAL_STATE, 5, NULL, MALLOC_CAP_SPIRAM) != pdPASS) {
+                ESP_LOGE(TAG, "Error creating protocol coordinator task");
+            }
         }
     }
 

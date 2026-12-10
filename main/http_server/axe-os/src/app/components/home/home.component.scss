@@ -18,6 +18,7 @@
     td {
         &.heatmap-cell {
             text-align: center;
+            height: 1.6rem;
             transition: background-color 2s ease-in-out;
             background-color: oklch(from var(--color-primary) var(--lightness, 0.5) c h);
             color: contrast-color(oklch(from var(--color-primary) var(--lightness, 0.5) c h));
@@ -25,142 +26,427 @@
     }
 }
 
-// Gridstack layout
-.grid-stack {
-    margin: -8px;
+// ---------------------------------------------------------------------------
+// Fixed dashboard layout (replaces Gridstack)
+// Desktop:  [Hashrate][Efficiency][Shares][Best Diff] [System]
+//           [Chart ........................................] [Hardware]
+//           [Pool ............][Block Header ..........] [Hardware]
+// ---------------------------------------------------------------------------
+.dash {
+    --dash-blue: #6ea8ff; // temperature bars (same blue as in the design draft)
 
-    .grid-stack-item-content {
-        container-type: size;
-        container-name: widget;
+    display: grid;
+    gap: 8px;
+    // 8 columns: Hashrate, Efficiency, Shares and Best Difficulty take 2 each
+    grid-template-columns: repeat(8, minmax(0, 1fr)) 320px;
+    grid-template-rows: auto minmax(280px, 1fr) auto;
+    height: calc(100vh - 8.5rem);
+    min-height: 640px;
+    grid-template-areas:
+        "hash  hash  eff   eff   shares shares best  best   misc"
+        "chart chart chart chart chart  chart  chart chart  hw"
+        "pool  pool  pool  pool  block  block  block block  hw";
+
+    > .card {
+        margin: 0;
+        padding: 0.5rem 0.75rem;
+        border-radius: 6px;
+        min-width: 0;
+        min-height: 0;
         overflow: hidden;
+    }
+}
 
-        > .card {
-            height: 100%;
-            min-height: 0;
-            margin: 0;
-            overflow: auto;
-            padding: 1.9rem;
-            position: relative;
+.area-hash   { grid-area: hash; }
+.area-eff    { grid-area: eff; }
+.area-shares { grid-area: shares; }
+.area-best   { grid-area: best; }
+.area-misc   { grid-area: misc; }
+.area-chart  { grid-area: chart; }
+.area-hw     { grid-area: hw; position: relative; overflow: hidden !important; }
+// hardware content must not influence row heights: it scrolls inside the card
+.area-hw > .hw-body { position: absolute; inset: 0.5rem 0.75rem; overflow: auto; }
+.area-pool   { grid-area: pool; overflow: visible !important; position: relative; z-index: 2; }
+.area-block  { grid-area: block; }
+.area-pool2  { grid-area: pool2; }
+.area-block2 { grid-area: block2; }
+
+// --- Card typography (design draft style) -----------------------------------
+.card-title {
+    display: block;
+    font-size: 0.68rem;
+    font-weight: 600;
+    letter-spacing: 0.07em;
+    text-transform: uppercase;
+    color: var(--color-text-secondary);
+    margin-bottom: 0.35rem;
+}
+
+.card-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 0.5rem;
+    margin-bottom: 0.35rem;
+
+    .card-title {
+        margin-bottom: 0;
+    }
+}
+
+.head-notes {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 0.1rem;
+}
+
+.head-note {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 0.35rem;
+    font-size: 0.7rem;
+    color: var(--color-text-secondary);
+    white-space: nowrap;
+}
+
+.big {
+    font-size: 1.45rem;
+    font-weight: 500;
+    line-height: 1.15;
+
+    .unit {
+        font-size: 0.8rem;
+        font-weight: 400;
+        color: var(--color-text-secondary);
+    }
+}
+
+.sub {
+    margin-top: 0.25rem;
+    font-size: 0.75rem;
+    color: var(--color-text-secondary);
+    display: flex;
+    flex-wrap: wrap;
+    column-gap: 0.4rem;
+    row-gap: 0.1rem;
+
+    b {
+        color: var(--color-primary);
+        font-weight: 600;
+
+        &.bad {
+            color: #ef4444;
         }
     }
 
-    .grid-stack-item {
-        &:has(app-dropdown ul) {
-            z-index: 100;
-
-            .grid-stack-item-content,
-            .grid-stack-item-content > .card {
-                overflow: visible;
-            }
-        }
+    .sep {
+        opacity: 0.6;
     }
 
-    // Chart widget: make the canvas fill the full card height
-    .grid-stack-item[gs-id="chart"] {
-        .grid-stack-item-content {
-            overflow: visible;
+    .val {
+        margin-left: 0.4rem;
+    }
+}
 
-            > .card {
-                display: flex;
-                flex-direction: column;
-                overflow: visible;
-                padding-bottom: 2rem;
+.area-hash .sub {
+    column-gap: 0.7rem;
+}
 
-                form {
-                    flex: 1;
-                    min-height: 0;
-                    display: flex;
-                    flex-direction: column;
+// Top row: same header height, same value height, same sub-line height,
+// so the big values and the small lines sit on one level across all four tiles
+.area-hash, .area-eff, .area-shares, .area-best {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    // header is a single line; the notes (Error / Expected) float top-right
+    // next to the value instead of pushing it down
+    .card-head { min-height: 0; margin-bottom: 0.5rem; }
+    .head-notes { position: absolute; top: 0.5rem; right: 0.75rem; }
+    .big { min-height: 1.7rem; display: flex; align-items: baseline; gap: 0.3rem; }
+    // sub line is pushed to the bottom edge of the card
+    .sub { min-height: 1rem; margin-top: auto; padding-top: 0.3rem; flex-wrap: nowrap; white-space: nowrap; }
+}
 
-                    app-chart {
-                        flex: 1;
-                        min-height: 0;
-                        display: flex;
-                        flex-direction: column;
+// --- Thin progress bars ------------------------------------------------------
+.bar {
+    position: relative;
+    height: 3px;
+    background: var(--color-border-content);
+    border-radius: 2px;
 
-                        ::ng-deep > div {
-                            flex: 1;
-                            min-height: 0;
-                            position: relative;
-                        }
-                    }
-                }
-            }
-        }
+    .fill {
+        height: 100%;
+        max-width: 100%;
+        background: var(--color-primary);
+        border-radius: 2px;
+        transition: width 0.5s ease;
     }
 
-    // Hide resize handles by default
-    .ui-resizable-handle,
-    .gs-resizable-handle {
-        display: none !important;
+    &.blue .fill {
+        background: var(--dash-blue);
     }
 
-    // Edit mode
-    &.gs-edit-mode {
-        .grid-stack-item > .grid-stack-item-content {
-            > .card {
-                border-color: transparent !important;
-                position: relative;
+    &.warn .fill {
+        background: #f59e0b;
+    }
 
-                &::after {
-                    content: '';
-                    position: absolute;
-                    top: 0;
-                    left: 0;
-                    right: 0;
-                    bottom: 0;
-                    border: 2px dashed var(--color-primary);
-                    border-radius: inherit;
-                    pointer-events: none;
-                    z-index: 1;
-                }
-            }
-        }
+    &.danger .fill {
+        background: #ef4444;
+    }
 
-        .ui-resizable-handle,
-        .gs-resizable-handle {
-            display: block !important;
+    // critical range: thin red strip just below the bar, never covered by the fill
+    .zone {
+        position: absolute;
+        top: 5px;
+        height: 2px;
+        background: #ef4444;
+        opacity: 0.75;
+        border-radius: 1px;
+    }
+
+    // marker (fan target temperature, nominal voltage), drawn above the fill
+    .tick {
+        position: absolute;
+        z-index: 1;
+        top: -2px;
+        width: 2px;
+        height: 7px;
+        margin-left: -1px;
+        background: var(--color-text-main);
+        opacity: 0.8;
+        border-radius: 1px;
+    }
+}
+
+.metric {
+    margin-bottom: 0.5rem;
+
+    &:last-child {
+        margin-bottom: 0;
+    }
+
+    h6 {
+        display: flex;
+        justify-content: space-between;
+        gap: 0.5rem;
+        margin: 0 0 0.2rem;
+        font-size: 0.8rem;
+        font-weight: 400;
+        color: var(--color-text-secondary);
+
+        .val {
+            color: var(--color-text-main);
+            white-space: nowrap;
         }
     }
 }
 
-@container widget (max-width: 250px) {
-    .card {
-        padding: 0.75rem;
-    }
-    .text-lg { font-size: 0.8rem; }
-    .text-2xl { font-size: 1.1rem; }
-    .text-sm { font-size: 0.65rem; }
-    h4 { font-size: 0.875rem; margin-bottom: 0.375rem; }
-    h6 { font-size: 0.75rem; margin-bottom: 0.25rem; }
-    .mb-3 { margin-bottom: 0.5rem; }
-    .mb-1 { margin-bottom: 0.125rem; }
-}
+// Chart: fill the card, no fixed 40vh
+.chart-card {
+    display: flex;
+    flex-direction: column;
+    overflow: visible !important;
+    padding-bottom: 0.5rem !important;
 
-@container widget (max-height: 200px) {
-    .card {
-        padding: 0.625rem 1rem;
-    }
-    h4 { font-size: 0.875rem; margin-bottom: 0.25rem; }
-    h6 { font-size: 0.75rem; margin-bottom: 0.125rem; }
-    .mb-3 { margin-bottom: 0.375rem; }
-    .mb-1 { margin-bottom: 0.125rem; }
-}
-
-@container widget (min-width: 500px) {
-    .card {
-        padding: 2rem;
-    }
-    .text-lg { font-size: 1.15rem; }
-    .text-2xl { font-size: 2.25rem; }
-    h4 { font-size: 1.2rem; }
-    .mb-3 { margin-bottom: 1.25rem; }
-}
-
-app-chart {
-    ::ng-deep > div {
+    .chart-wrap {
         position: relative;
-        min-height: 40vh;
+        flex: 1;
+        min-height: 0;
+
+        > app-chart {
+            position: absolute;
+            inset: 0;
+        }
     }
 }
 
+// --- Dual pool cards ----------------------------------------------------------
+// Dual view: one row per pool (Pool | Block Header, same layout as solo).
+// The chart shrinks so that everything fits on a 1920x1080 screen without scrolling.
+.dash.is-dual {
+    grid-template-rows: auto minmax(200px, 1fr) auto auto;
+    grid-template-areas:
+        "hash  hash  eff   eff   shares shares best   best   misc"
+        "chart chart chart chart chart  chart  chart  chart  hw"
+        "pool  pool  pool  pool  block  block  block  block  hw"
+        "pool2 pool2 pool2 pool2 block2 block2 block2 block2 hw";
+
+    // keep the two pool rows compact: long output lists scroll inside the card
+    .outputs { max-height: 2.6rem; }
+}
+
+.chip {
+    font-size: 0.65rem;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    padding: 1px 7px;
+    border-radius: 9px;
+    color: #0a0e14;
+    background: var(--color-primary);
+
+    &.chip-b {
+        background: var(--dash-blue);
+    }
+}
+
+.dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #6b7280;
+
+    &.ok  { background: #4cc38a; }
+    &.off { background: #ef4444; }
+}
+
+.warn-line {
+    font-size: 0.72rem;
+    color: #eab308;
+    margin-bottom: 0.35rem;
+
+    i { margin-right: 0.25rem; }
+}
+
+// Hardware column
+.hw-body {
+    display: flex;
+    flex-direction: column;
+    gap: 0.6rem;
+}
+
+.hw-sec + .hw-sec {
+    border-top: 1px solid var(--color-border-content);
+    padding-top: 0.5rem;
+}
+
+.registers summary {
+    list-style-position: inside;
+}
+
+.outputs {
+    max-height: 6rem;
+    overflow: auto;
+}
+
+// ---------------------------------------------------------------------------
+// Tablet
+// ---------------------------------------------------------------------------
+@media (max-width: 1199px) {
+    .dash.is-dual {
+        grid-template-rows: none;
+    }
+
+    .dash {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        grid-template-rows: none;
+        height: auto;
+        min-height: 0;
+        grid-template-areas:
+            "hash  eff"
+            "shares shares"
+            "best  best"
+            "chart chart"
+            "hw    hw"
+            "pool  block"
+            "misc  misc";
+    }
+
+    .area-chart {
+        height: 340px;
+    }
+
+    .dash.is-dual {
+        grid-template-areas:
+            "hash  eff"
+            "shares shares"
+            "best  best"
+            "chart chart"
+            "hw    hw"
+            "pool  block"
+            "pool2 block2"
+            "misc  misc";
+    }
+
+    .area-hw {
+        position: static;
+        overflow: visible !important;
+    }
+
+    .area-hw > .hw-body {
+        position: static;
+        overflow: visible;
+    }
+
+    .hw-body {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 1rem;
+        align-items: start;
+    }
+
+    .hw-sec + .hw-sec {
+        border-top: 0;
+        padding-top: 0;
+    }
+
+    .registers {
+        grid-column: 1 / -1;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Phone
+// ---------------------------------------------------------------------------
+@media (max-width: 767px) {
+    .dash {
+        grid-template-columns: minmax(0, 1fr);
+        grid-template-areas:
+            "hash"
+            "eff"
+            "shares"
+            "best"
+            "chart"
+            "hw"
+            "pool"
+            "block"
+            "misc";
+    }
+
+    .area-chart {
+        height: 300px;
+    }
+
+    .dash.is-dual {
+        grid-template-areas:
+            "hash"
+            "eff"
+            "shares"
+            "best"
+            "chart"
+            "hw"
+            "pool"
+            "block"
+            "pool2"
+            "block2"
+            "misc";
+    }
+
+    .hw-body {
+        display: flex;
+        flex-direction: column;
+        gap: 0.6rem;
+    }
+
+    .hw-sec + .hw-sec {
+        border-top: 1px solid var(--color-border-content);
+        padding-top: 0.5rem;
+    }
+}
+
+// Small line under the big value (e.g. "all-time best", "total")
+.note {
+    font-size: 0.7rem;
+    color: var(--color-text-secondary);
+    margin-top: 0.1rem;
+}

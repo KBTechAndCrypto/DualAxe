@@ -2,19 +2,187 @@
   <span class="text-red-500">Not available - Power fault</span>
 </ng-template>
 
-@if (info$ | async; as info) {
-  @for (message of messages; track message.type) {
-    <div class="flex items-center justify-center gap-2 p-4 rounded-lg border w-full mb-3 text-center"
-      [style.background-color]="'var(--color-message-' + message.severity + '-bg)'"
-      [style.color]="'var(--color-message-' + message.severity + '-text)'"
-      [style.border-color]="'var(--color-message-' + message.severity + '-border)'">
-      <i [class]="message.severity === 'info' ? 'pi pi-info-circle' : message.severity === 'warn' ? 'pi pi-exclamation-triangle' : 'pi pi-times-circle'"></i>
-      <span>{{message.text}}</span>
+<!-- Thin progress bar. tone: '' (primary) | 'blue' | add 'warn' for orange or 'danger' for red.
+     tick: optional marker position in %. zoneFrom/zoneTo: optional critical range in % (thin red strip below the bar) -->
+<ng-template #bar let-value="value" let-tone="tone" let-tick="tick" let-tickLabel="tickLabel"
+             let-zoneFrom="zoneFrom" let-zoneTo="zoneTo" let-zoneLabel="zoneLabel">
+  <div class="bar" [ngClass]="tone">
+    <div class="fill" [style.width.%]="clampPct(value)"></div>
+    @if (zoneFrom !== null && zoneFrom !== undefined) {
+      <span class="zone" [style.left.%]="clampPct(zoneFrom)" [style.width.%]="clampPct(zoneTo) - clampPct(zoneFrom)" [attr.title]="zoneLabel"></span>
+    }
+    @if (tick !== null && tick !== undefined) {
+      <span class="tick" [style.left.%]="clampPct(tick)" [attr.title]="tickLabel"></span>
+    }
+  </div>
+</ng-template>
+
+<!-- Dual pool: per pool two cards in the same style as the solo view (Pool | Block Header) -->
+<ng-template #dualPoolInfo let-s="s">
+  <div class="flex flex-nowrap justify-between items-center gap-2 mb-1">
+    <span class="card-title !mb-0 flex items-center gap-2">
+      Pool
+      <span class="chip" [ngClass]="s.slot === 0 ? 'chip-a' : 'chip-b'">{{ poolLetter(s) }}</span>
+      <span class="dot" [ngClass]="s.connected ? 'ok' : 'off'" [attr.title]="s.connected ? 'Connected' : 'Disconnected'"></span>
+    </span>
+    <span class="head-note">
+      Share <b class="text-primary">{{ s.effectiveBalance ?? '--' }}%</b>
+      @if ((s.effectiveBalance ?? 0) !== (s.slot === 0 ? poolBalance : 100 - poolBalance)) {
+        <i class="pi pi-exclamation-triangle text-yellow-500" appTooltip="Effective share differs from the configured balance (one pool is down or has no work)" tooltipPosition="top"></i>
+      }
+    </span>
+  </div>
+
+  @if (versionRollingWarning(s)) {
+    <div class="warn-line">
+      <i class="pi pi-exclamation-triangle"></i>
+      Version rolling not OK for this pool (mask {{ s.versionMask || '--' }}) – hashrate may suffer.
+    </div>
+  }
+  @if (s.lastError) {
+    <div class="warn-line">
+      <i class="pi pi-info-circle"></i> {{ s.lastError }}
     </div>
   }
 
+  <div class="flex flex-nowrap">
+    <div class="w-32 shrink-0 text-secondary">URL</div>
+    <div class="min-w-0 break-all">
+      <tooltip-text-icon
+        text="{{ s.url ? (s.url + ':' + s.port) : ('Pool #' + (s.poolIndex + 1)) }}"
+        tooltip="{{ s.connectionInfo || (s.connected ? 'Connected' : 'Disconnected') }}"
+      />
+    </div>
+  </div>
+
+  @if (s.user) {
+    <div class="flex flex-nowrap items-baseline">
+      <div class="w-32 shrink-0 text-secondary">User</div>
+      <div class="min-w-0 break-all" appTooltip="{{ s.user }}" tooltipPosition="top" sensitive-data>
+        <span class="font-mono font-bold text-base">{{ getAddressPart(s.user) | address }}</span>{{ getSuffixPart(s.user) }}
+      </div>
+    </div>
+  }
+
+  <div class="flex flex-nowrap">
+    <div class="w-32 shrink-0 text-secondary">
+      <tooltip-text-icon text="Time" tooltip="Time it takes for the pool to respond to a share" />
+    </div>
+    @if ((s.responseTime ?? 0) > 0) {
+      <span [appTooltip]="'min ' + (s.responseTimeMin | number:'1.0-1') + ' / max ' + (s.responseTimeMax | number:'1.0-1') + ' ms'" tooltipPosition="top">{{ s.responseTime | number:'1.1-1' }} ms</span>
+    } @else { -- }
+  </div>
+
+  <div class="flex flex-nowrap">
+    <div class="w-32 shrink-0 text-secondary">Difficulty</div>
+    {{ (s.poolDifficulty ?? 0) > 0 ? (s.poolDifficulty | number:'1.0-2') : '--' }}
+  </div>
+
+  <div class="flex flex-nowrap">
+    <div class="w-32 shrink-0 text-secondary">Shares</div>
+    <div>
+      {{ s.sharesAccepted | number:'1.0-0' }}
+      / <span [class.text-red-500]="s.sharesRejected > 0">{{ s.sharesRejected | number:'1.0-0' }} rej.</span>
+      @if ((s.sharesPending ?? 0) > 0) { <span class="text-yellow-500"> · {{ s.sharesPending }} pending</span> }
+    </div>
+  </div>
+
+  <div class="flex flex-nowrap">
+    <div class="w-32 shrink-0 text-secondary">Best (session)</div>
+    {{ s.bestSessionDiff | diffSuffix }}
+  </div>
+
+  <div class="flex flex-nowrap">
+    <div class="w-32 shrink-0 text-secondary">Jobs sent</div>
+    {{ s.jobsSent | number:'1.0-0' }}
+    @if ((s.reconnects ?? 0) > 0) {
+      <span class="text-secondary ml-2">· {{ s.reconnects }} reconnects</span>
+    }
+  </div>
+</ng-template>
+
+<ng-template #dualPoolBlock let-s="s">
+  <span class="card-title flex items-center gap-2">
+    Block Header
+    <span class="chip" [ngClass]="s.slot === 0 ? 'chip-a' : 'chip-b'">{{ poolLetter(s) }}</span>
+    @for (signal of (s.block?.signals ?? []); track signal) {
+      <span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-semibold bg-green-500 text-white normal-case tracking-normal">{{ signal }}</span>
+    }
+  </span>
+
+  <div class="flex flex-nowrap">
+    <div class="w-28 shrink-0 text-secondary">Height</div>
+    {{ s.block?.height }}
+  </div>
+
+  <div class="flex flex-nowrap">
+    <div class="w-28 shrink-0 text-secondary">Difficulty</div>
+    @if (s.block?.networkDifficulty) {
+      <div class="cursor-pointer" appTooltip="{{ s.block?.networkDifficulty | number:'1.0-0' }}" tooltipPosition="bottom">
+        {{ s.block?.networkDifficulty | diffSuffix }}
+      </div>
+    }
+  </div>
+
+  <div class="flex flex-nowrap items-baseline">
+    <div class="w-28 shrink-0 text-secondary">Scriptsig</div>
+    <div class="font-mono text-sm min-w-0 break-all">{{ s.block?.scriptsig }}</div>
+  </div>
+
+  <div class="flex flex-nowrap">
+    <div class="w-28 shrink-0 text-secondary">{{ poolDecodesCoinbase(s) ? 'Value' : 'Amount' }}</div>
+    @if (s.block?.coinbaseValueTotalSatoshis) {
+      @if (poolDecodesCoinbase(s)) {
+        {{ s.block?.coinbaseValueTotalSatoshis | sats }}
+      } @else {
+        {{ (s.block?.coinbaseValueTotalSatoshis ?? 0) / 100_000_000 }}
+      }
+    }
+  </div>
+
+  @let payout = poolPayoutPercentage(s);
+  @if (payout >= 0 && poolDecodesCoinbase(s)) {
+    <div class="flex flex-nowrap">
+      <div class="w-28 shrink-0 text-secondary">
+        <tooltip-text-icon text="Share" tooltip="Percentage of the block reward that will be paid out to your address if you find a block." />
+      </div>
+      <div [style.color]="payout >= 95 ? 'green' : 'red'">{{ payout | number:'1.0-1' }}%</div>
+    </div>
+  }
+
+  @if (poolDecodesCoinbase(s) && (s.block?.coinbaseOutputs?.length ?? 0) > 0) {
+    <div class="flex flex-nowrap items-baseline">
+      <div class="w-28 shrink-0 text-secondary">Outputs</div>
+      <div class="w-full min-w-0 outputs">
+        @for (output of s.block?.coinbaseOutputs; track $index) {
+          @if (output.value > 0) {
+            <div class="flex justify-between gap-2">
+              <span class="font-mono text-sm" appTooltip="{{ output.address }}" tooltipPosition="top">{{ output.address | address }}</span>
+              <span class="text-sm">{{ output.value | sats }}</span>
+            </div>
+          }
+        }
+      </div>
+    </div>
+  }
+</ng-template>
+
+@if (info$ | async; as info) {
+  @for (message of messages; track message.type) {
+    <!-- "Reward share" warning is shown inside the Pool card instead of a banner -->
+    @if (message.type !== 'NOT_SOLO_MINING') {
+      <div class="flex items-center justify-center gap-2 px-3 py-2 rounded-lg border w-full mb-2 text-center text-sm"
+        [style.background-color]="'var(--color-message-' + message.severity + '-bg)'"
+        [style.color]="'var(--color-message-' + message.severity + '-text)'"
+        [style.border-color]="'var(--color-message-' + message.severity + '-border)'">
+        <i [class]="message.severity === 'info' ? 'pi pi-info-circle' : message.severity === 'warn' ? 'pi pi-exclamation-triangle' : 'pi pi-times-circle'"></i>
+        <span>{{message.text}}</span>
+      </div>
+    }
+  }
+
   @if (info.showNewBlock) {
-    <div class="bg-green-100 dark:bg-green-950 border border-green-200 dark:border-green-800 text-green-800 dark:text-green-200 w-full mb-3 py-3 rounded-lg">
+    <div class="bg-green-100 dark:bg-green-950 border border-green-200 dark:border-green-800 text-green-800 dark:text-green-200 w-full mb-2 py-2 rounded-lg">
       <div class="flex justify-between items-center w-full px-3">
         <span>Today is your lucky day! Your device has found {{ info.blockFound === 1 ? 'a block' : info.blockFound + ' blocks' }} 🎉</span>
         <button type="button" class="cursor-pointer" style="line-height: 1;" (click)="dismissBlockFound()" appTooltip="Dismiss" tooltipPosition="left">
@@ -24,571 +192,295 @@
     </div>
   }
 
-  <div class="grid-stack" [class.gs-edit-mode]="editMode" #gridStack>
+  <div class="dash" [class.is-dual]="dualPoolActive">
+
     <!-- Hashrate -->
-    <div class="grid-stack-item" gs-id="hashrate">
-      <div class="grid-stack-item-content">
-        <div class="card">
-          <div class="flex flex-col justify-between">
-            <span class="block text-lg font-medium mb-4">Hashrate</span>
-
-            @if (!info.power_fault) {
-              <div class="flex items-center justify-between gap-2 mb-4">
-                <span class="font-medium text-2xl whitespace-nowrap">
-                  {{info.hashRate | hashSuffix}}
-                </span>
-                <table class="text-sm">
-                  <thead>
-                    <tr>
-                      <th class="p-0 text-secondary font-normal leading-none">
-                        <tooltip-text-icon class="pl-2"
-                          text="Error"
-                          tooltip="Hash error percentage as reported by the ASIC. A small amount of errors every few seconds is normal. Frequency changes, agressive overclocking, undervoltage or a bad power supply can significantly increase the error rate."
-                        />
-                      </th>
-                      @if (info.expectedHashrate) {
-                        <th class="p-0 pl-3 text-secondary font-normal leading-none">
-                          Expected
-                        </th>
-                      }
-                    </tr>
-                  </thead>
-                  <tbody>
-                    <tr>
-                      <td class="p-0 text-center leading-none">
-                        {{info.errorPercentage | number: '1.2-2'}}%
-                      </td>
-                      @if (info.expectedHashrate) {
-                        <td class="p-0 pl-3 text-center leading-none whitespace-nowrap">
-                          {{info.expectedHashrate | hashSuffix: { tickmark: true } }}
-                        </td>
-                      }
-                    </tr>
-                  </tbody>
-                </table>
-              </div>
-
-              <table class="px-1 border border-surface rounded-sm">
-                <thead>
-                  <tr>
-                    @for (i of hashrateAverages; track i.key) {
-                      <th class="p-0 text-secondary font-normal leading-none">
-                        {{i.label}}
-                      </th>
-                    }
-                  </tr>
-                </thead>
-                <tbody>
-                  <tr>
-                    @for (i of hashrateAverages; track i.key) {
-                      <td class="p-0 text-center text-primary font-medium">
-                        {{ info[i.key] | hashSuffix }}
-                      </td>
-                    }
-                  </tr>
-                </tbody>
-              </table>
-            } @else {
-              <ng-container *ngTemplateOutlet="powerFault" />
+    <div class="card area-hash">
+      <div class="card-head">
+        <span class="card-title">Hashrate</span>
+        @if (!info.power_fault) {
+          <span class="head-notes">
+            <span class="head-note">
+              <tooltip-text-icon
+                text="Error"
+                tooltip="Hash error percentage as reported by the ASIC. A small amount of errors every few seconds is normal. Frequency changes, agressive overclocking, undervoltage or a bad power supply can significantly increase the error rate."
+              />
+              {{info.errorPercentage | number: '1.2-2'}}%
+            </span>
+            @if (info.expectedHashrate) {
+              <span class="head-note">Expected {{info.expectedHashrate | hashSuffix: { tickmark: true } }}</span>
             }
-          </div>
-        </div>
+          </span>
+        }
       </div>
+
+      @if (!info.power_fault) {
+        <div class="big">{{info.hashRate | hashSuffix}}</div>
+        <div class="sub">
+          @for (i of hashrateAverages; track i.key) {
+            <span class="whitespace-nowrap">{{i.label}}<b class="val">{{ info[i.key] | hashSuffix }}</b></span>
+            @if (!$last) { <span class="sep">·</span> }
+          }
+        </div>
+      } @else {
+        <ng-container *ngTemplateOutlet="powerFault" />
+      }
     </div>
 
     <!-- Efficiency -->
-    <div class="grid-stack-item" gs-id="efficiency">
-      <div class="grid-stack-item-content">
-        <div class="card">
-          <div class="flex flex-col justify-between">
-            <span class="block text-lg font-medium mb-4">Efficiency</span>
-
-            @if (!info.power_fault) {
-              <div class="flex items-center justify-between gap-2 mb-4">
-                <span class="font-medium text-2xl whitespace-nowrap">
-                  {{efficiency | number: '1.2-2'}} J/Th
-                </span>
-                <table class="text-sm">
-                  <thead>
-                    <tr>
-                      <th class="p-0 text-secondary font-normal leading-none">
-                        Expected
-                      </th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    <tr>
-                      <td class="p-0 text-center leading-none whitespace-nowrap">
-                        {{expectedEfficiency | number: '1.2-2'}} J/Th
-                      </td>
-                    </tr>
-                  </tbody>
-                </table>
-              </div>
-
-              <div>
-                <span class="text-primary font-medium whitespace-nowrap">
-                  {{efficiencyAverage | number: '1.2-2'}} J/Th
-                </span>
-                <span class="text-secondary">
-                  Average
-                </span>
-              </div>
-            } @else {
-              <ng-container *ngTemplateOutlet="powerFault" />
-            }
-          </div>
-        </div>
+    <div class="card area-eff">
+      <div class="card-head">
+        <span class="card-title">Efficiency</span>
+        @if (!info.power_fault) {
+          <span class="head-notes">
+            <span class="head-note">Expected {{expectedEfficiency | number: '1.2-2'}} J/Th</span>
+          </span>
+        }
       </div>
+
+      @if (!info.power_fault) {
+        <div class="big">{{efficiency | number: '1.2-2'}} <span class="unit">J/Th</span></div>
+        <div class="sub">
+          <span class="whitespace-nowrap">Avg<b class="val">{{efficiencyAverage | number: '1.2-2'}}</b> J/Th</span>
+        </div>
+      } @else {
+        <ng-container *ngTemplateOutlet="powerFault" />
+      }
     </div>
 
     <!-- Shares -->
-    <div class="grid-stack-item" gs-id="shares">
-      <div class="grid-stack-item-content">
-        <div class="card">
-          <div class="flex justify-between mb-4">
-            <div>
-              <span class="block text-lg font-medium mb-4">Shares
-                <i class="pi pi-arrow-up transition-opacity duration-500 ml-2 text-sm align-middle text-green-500" [ngClass]="{'opacity-100': flashShareAccepted, 'opacity-0': !flashShareAccepted}" appTooltip="Share Accepted" tooltipPosition="top"></i>
-                <i class="pi pi-times transition-opacity duration-500 ml-1 text-sm align-middle text-red-500" [ngClass]="{'opacity-100': flashShareRejected, 'opacity-0': !flashShareRejected}" appTooltip="Share Rejected" tooltipPosition="top"></i>
-              </span>
-              <div class="font-medium text-2xl">
-                {{info.sharesAccepted | number: '1.0-0'}}
-                @if ((info.sharesPending ?? 0) > 0) {
-                  <span class="text-base font-medium text-yellow-500 ml-2" pTooltip="Shares submitted to the pool but not yet acknowledged. The pool may batch acks, so this clears once it catches up." tooltipPosition="top">{{ info.sharesPending }} pending</span>
-                }
-              </div>
-            </div>
-          </div>
-          @if (info.sharesRejected === 0) {
-            <div>
-              <span class="text-red-500 font-medium">0 </span>
-              <span class="text-secondary">rejected</span>
-            </div>
-          } @else {
-            @for (sharesRejectedReason of sortedRejectionReasons; track trackByReason($index, sharesRejectedReason)) {
-              <div>
-                <span class="text-red-500 font-medium">
-                  {{ sharesRejectedReason.count | number: '1.0-0' }}
-                </span>
-                <span class="text-secondary">
-                  {{ sharesRejectedReason.message }}
-                </span>
-                <tooltip-text-icon
-                  [text]="'(' + (sharesRejectedReason.percentage | number:'1.2-2') + ' %)'"
-                  [tooltip]="getRejectionExplanation(sharesRejectedReason.message)"
-                  [split]=false />
-              </div>
-            }
-          }
-        </div>
+    <div class="card area-shares">
+      <div class="card-head">
+        <span class="card-title">Shares
+          <i class="pi pi-arrow-up transition-opacity duration-500 ml-2 text-sm align-middle text-green-500" [ngClass]="{'opacity-100': flashShareAccepted, 'opacity-0': !flashShareAccepted}" appTooltip="Share Accepted" tooltipPosition="top"></i>
+          <i class="pi pi-times transition-opacity duration-500 ml-1 text-sm align-middle text-red-500" [ngClass]="{'opacity-100': flashShareRejected, 'opacity-0': !flashShareRejected}" appTooltip="Share Rejected" tooltipPosition="top"></i>
+        </span>
       </div>
-    </div>
-
-    <!-- Best Difficulty -->
-    <div class="grid-stack-item" gs-id="bestdiff">
-      <div class="grid-stack-item-content">
-        <div class="card">
-          <div class="flex justify-between mb-4">
-            <div>
-              <span class="block text-lg font-medium mb-4">Best Difficulty</span>
-              <div class="font-medium text-2xl">
-                <span class="cursor-pointer" appTooltip="{{info.bestDiff | number:'1.0-0'}}" tooltipPosition="bottom">
-                  {{info.bestDiff | diffSuffix}}
-                </span>
-                <span class="text-secondary text-lg">all-time best</span>
-
-              </div>
-            </div>
-          </div>
-          <div>
-            <span class="font-medium cursor-pointer" appTooltip="{{info.bestSessionDiff | number:'1.0-0'}}" tooltipPosition="bottom">
-              {{info.bestSessionDiff | diffSuffix}}
-            </span>
-            <span class="text-secondary text-lg">session best</span>
-          </div>
-        </div>
+      <div class="big">
+        {{info.sharesAccepted | number: '1.0-0'}}
+        @if ((info.sharesPending ?? 0) > 0) {
+          <span class="text-base font-medium text-yellow-500 ml-2" pTooltip="Shares submitted to the pool but not yet acknowledged. The pool may batch acks, so this clears once it catches up." tooltipPosition="top">{{ info.sharesPending }} pending</span>
+        }
       </div>
-    </div>
-
-    <!-- Chart -->
-    <div class="grid-stack-item" gs-id="chart">
-      <div class="grid-stack-item-content">
-        @if (!info.power_fault) {
-          <div class="card">
-            <form [formGroup]="form">
-              <div class="flex flex-nowrap justify-between mb-3">
-                <app-dropdown
-                  formControlName="chartY1Unit"
-                  [options]="chartUnitGroups"
-                  class="w-40 text-sm">
-                </app-dropdown>
-                <app-dropdown
-                  formControlName="chartY2Unit"
-                  [options]="chartUnitGroups"
-                  class="w-40 text-sm">
-                </app-dropdown>
-              </div>
-
-              <app-chart #chart id="chart" [data]="chartData" [options]="chartOptions"></app-chart>
-            </form>
-          </div>
+      <div class="sub">
+        @if (info.sharesRejected === 0) {
+          <span><b class="bad">0</b> rejected</span>
+        } @else {
+          <!-- All rejections in one line, labelled by kind ("stale" if all are stale, else "rejected");
+               single reasons in the tooltip, counts per pool in the pool cards -->
+          <span class="whitespace-nowrap">
+            <b class="bad">{{ info.sharesRejected | number: '1.0-0' }}</b>
+            {{ rejectedLabel }}
+            <tooltip-text-icon
+              [text]="'(' + (rejectedPercentage | number:'1.2-2') + ' %)'"
+              [tooltip]="rejectedTooltip"
+              [split]=false />
+          </span>
         }
       </div>
     </div>
 
-    <!-- Power -->
-    <div class="grid-stack-item" gs-id="power">
-      <div class="grid-stack-item-content">
-        <div class="card">
-          <h4 class="text-center font-medium">Power</h4>
+    <!-- Best Difficulty -->
+    <div class="card area-best">
+      <div class="card-head">
+        <span class="card-title">Best Difficulty</span>
+      </div>
+      <div class="big">
+        <span class="cursor-pointer" appTooltip="{{info.bestDiff | number:'1.0-0'}}" tooltipPosition="bottom">
+          {{info.bestDiff | diffSuffix}}
+        </span>
+      </div>
+      <div class="note">all-time best</div>
+      <div class="sub">
+        <span class="cursor-pointer" appTooltip="{{info.bestSessionDiff | number:'1.0-0'}}" tooltipPosition="bottom">
+          Session<b class="val">{{info.bestSessionDiff | diffSuffix}}</b>
+        </span>
+      </div>
+    </div>
 
-          <div class="mb-4">
-            <h6 class="flex justify-between mb-1">
-              Power<span>{{info.power}} W</span>
-            </h6>
-            <app-progressbar [value]="(info.power / info.maxPower) * 100"></app-progressbar>
+    <!-- System -->
+    <div class="card area-misc">
+      <div class="card-head">
+        <span class="card-title">System</span>
+      </div>
+
+      <div class="flex flex-nowrap mb-1">
+        <div class="w-28 shrink-0 text-secondary">
+          <span>Uptime</span>
+        </div>
+        <div>
+          <span>{{ info.uptimeSeconds | dateAgo: { intervals: 2, strict:true, short:false } }}</span>
+        </div>
+      </div>
+
+      @if (info.totalUptimeSeconds) {
+        <div class="flex flex-nowrap mb-1">
+          <div class="w-28 shrink-0 text-secondary">
+            <span>Total Uptime</span>
+          </div>
+          <div>
+            <span>{{ info.totalUptimeSeconds | dateAgo: { intervals: 2, strict:true, short:false } }}</span>
+          </div>
+        </div>
+      }
+
+      @if (info.totalLog2Work) {
+        <div class="flex flex-nowrap">
+          <div class="w-28 shrink-0 text-secondary">
+            <tooltip-text-icon
+              text="Hashes"
+              tooltip="Approximate number of your total accumulated hashes (personal mining effort)."
+            />
+          </div>
+          <div>
+            <span class="cursor-pointer font-medium" appTooltip="{{info.totalHashes | number}} total hashes" tooltipPosition="bottom">
+              2<sup class="leading-none align-baseline relative -top-[0.4em]">{{info.totalLog2Work | number:'1.6-6'}}</sup>
+            </span>
+          </div>
+        </div>
+      }
+    </div>
+
+    <!-- Chart (fixed: hashrate left, temperatures right) -->
+    @if (!info.power_fault) {
+      <div class="card area-chart chart-card">
+        <div class="chart-wrap">
+          <app-chart #chart id="chart" [data]="chartData" [options]="chartOptions"></app-chart>
+        </div>
+      </div>
+    } @else {
+      <div class="card area-chart">
+        <ng-container *ngTemplateOutlet="powerFault" />
+      </div>
+    }
+
+    <!-- Hardware: Power, Temperatures, Fan, Registers -->
+    <div class="card area-hw">
+      <div class="hw-body">
+
+        <!-- Power -->
+        <div class="hw-sec">
+          <span class="card-title">Power</span>
+
+          <!-- Scale = 12 V input rating (180 W), red strip from the warning level -->
+          <div class="metric">
+            <h6>Power<span class="val">{{info.power}} W</span></h6>
+            <ng-container *ngTemplateOutlet="bar; context: {
+              value: (info.power / powerScale) * 100,
+              tone: info.power >= powerScale ? 'danger' : (info.power >= powerWarn ? 'warn' : ''),
+              zoneFrom: (powerWarn / powerScale) * 100,
+              zoneTo: 100,
+              zoneLabel: 'Warning from ' + powerWarn + ' W, limit ' + powerScale + ' W'
+            }" />
           </div>
 
-          <div class="mb-4">
-            <h6 class="flex justify-between mb-1">
-              Input Voltage<span>{{info.voltage}} V</span>
-            </h6>
-            <app-progressbar
-              [value]="((info.voltage / (info.nominalVoltage + .5)) * 100)"
-              [markers]="[{ value: (info.nominalVoltage / (info.nominalVoltage + .5)) * 100, label: info.nominalVoltage + ' V' }]">
-            </app-progressbar>
-            <!-- Adding 0.949 because we want to give it the 5mV headroom for weak psu's  -->
-            @if (info.voltage < (info.nominalVoltage) * 0.949) {
-              <strong class="text-red-500">
+          <!-- Scale from nominal - 1.5 V to nominal + 0.5 V, red strip below the low voltage limit -->
+          <div class="metric">
+            <h6>Input Voltage<span class="val">{{info.voltage}} V</span></h6>
+            <ng-container *ngTemplateOutlet="bar; context: {
+              value: inputVoltagePct(info.voltage),
+              tone: info.voltage < lowInputVoltage ? 'danger' : '',
+              tick: inputVoltagePct(info.nominalVoltage),
+              tickLabel: 'Nominal ' + info.nominalVoltage + ' V',
+              zoneFrom: 0,
+              zoneTo: inputVoltagePct(lowInputVoltage),
+              zoneLabel: 'Low voltage below ' + lowInputVoltage.toFixed(1) + ' V'
+            }" />
+            @if (info.voltage < lowInputVoltage) {
+              <strong class="text-red-500 text-sm">
                 Danger: Low Voltage
               </strong>
             }
           </div>
 
-          <div class="mb-4">
-            <h6 class="flex justify-between mb-1">
-              ASIC Frequency<span>{{info.actualFrequency | number: '1.0-4'}} MHz</span>
-            </h6>
-            <app-progressbar [value]="(info.actualFrequency / maxFrequency) * 100"></app-progressbar>
+          <!-- Scale = hard overclock limit -->
+          <div class="metric">
+            <h6>ASIC Frequency<span class="val">{{info.actualFrequency | number: '1.0-4'}} MHz</span></h6>
+            <ng-container *ngTemplateOutlet="bar; context: { value: (info.actualFrequency / maxFrequency) * 100, tone: '' }" />
           </div>
 
-          <div>
-            <h6 class="flex justify-between mb-1">
-              Measured ASIC Voltage<span>{{info.coreVoltageActual}} V</span>
-            </h6>
-            <app-progressbar [value]="(info.coreVoltageActual / 1.8) * 100"></app-progressbar>
+          <div class="metric">
+            <h6>Measured ASIC Voltage<span class="val">{{info.coreVoltageActual | number:'1.3-3'}} V</span></h6>
+            <ng-container *ngTemplateOutlet="bar; context: { value: (info.coreVoltageActual / 1.8) * 100, tone: '' }" />
           </div>
         </div>
-      </div>
-    </div>
 
-    <!-- Heat -->
-    <div class="grid-stack-item" gs-id="heat">
-      <div class="grid-stack-item-content">
-        <div class="card">
-          <h4 class="text-center font-medium">Heat</h4>
+        <!-- Heat -->
+        <div class="hw-sec">
+          <span class="card-title">Temperature</span>
 
-          <div class="mb-4">
-            <h6 class="flex justify-between mb-1">
-              @if (info.temp2 > 0) {
-                ASIC Temperature 1
-              } @else {
-                ASIC Temperature
-              }
-              <span>
-                @if (info.temp > 0) {
-                  {{info.temp}} °C
-                } @else {
-                  --
-                }
-              </span>
-            </h6>
-            <app-progressbar
-              [value]="(info.temp / maxTemp) * 100"
-              [markers]="[{ value: (info.temptarget / maxTemp) * 100, label: info.temptarget + ' °C', visible: info.autofanspeed === 1 && 0 >= info.temp2 }]">
-            </app-progressbar>
-
-            @if (info.temp >= 70) {
-              <strong class="text-red-500">
-                Danger: High Temperature
-              </strong>
+          @for (t of [info.temp, info.temp2]; track $index) {
+            @if (t > 0) {
+              <div class="metric">
+                <h6>
+                  <span>
+                    {{ info.temp2 > 0 ? 'ASIC ' + ($index + 1) : 'ASIC Temperature' }}
+                    @if (t >= tempDanger) {
+                      <strong class="text-red-500 text-sm ml-1">Danger: High Temperature</strong>
+                    }
+                  </span>
+                  <span class="val">{{ t }} °C</span>
+                </h6>
+                <!-- Scale = 75 °C protection limit; orange from 70 °C, red from 73 °C;
+                     tick = fan target temperature (all ASICs, automatic fan control only) -->
+                <ng-container *ngTemplateOutlet="bar; context: {
+                  value: (t / maxTemp) * 100,
+                  tone: t >= tempDanger ? 'blue danger' : (t >= tempWarn ? 'blue warn' : 'blue'),
+                  tick: info.autofanspeed === 1 ? (info.temptarget / maxTemp) * 100 : null,
+                  tickLabel: 'Fan target ' + info.temptarget + ' °C',
+                  zoneFrom: (tempDanger / maxTemp) * 100,
+                  zoneTo: 100,
+                  zoneLabel: 'Danger from ' + tempDanger + ' °C, protection at ' + maxTemp + ' °C'
+                }" />
+              </div>
             }
-          </div>
-
-          @if (info.temp2 > 0) {
-            <div class="mb-4">
-              <h6 class="flex justify-between mb-1">
-                ASIC Temperature 2
-                <span>
-                  {{info.temp2}} °C
-                </span>
-              </h6>
-              <app-progressbar
-                [value]="(info.temp2 / maxTemp) * 100"
-                [markers]="[{ value: (info.temptarget / maxTemp) * 100, label: info.temptarget + ' °C', visible: info.autofanspeed === 1 }]">
-              </app-progressbar>
-
-              @if (info.temp2 >= 70) {
-                <strong class="text-red-500">
-                  Danger: High Temperature
-                </strong>
-              }
-            </div>
           }
 
           @if (info.vrTemp > 0) {
-            <div class="mb-4">
-              <h6 class="flex justify-between mb-1">
-                Voltage Regulator Temperature<span>{{info.vrTemp}} °C</span>
-              </h6>
-              <app-progressbar [value]="(info.vrTemp / 120) * 100"></app-progressbar>
-
-              @if (info.vrTemp >= 105) {
-                <strong class="text-red-500">
-                  Danger: High Temperature
-                </strong>
-              }
-            </div>
-          }
-        </div>
-      </div>
-    </div>
-
-    <!-- Fan -->
-    <div class="grid-stack-item" gs-id="fan">
-      <div class="grid-stack-item-content">
-        <div class="card">
-          <h4 class="text-center font-medium">Fan</h4>
-
-          <div class="mb-4">
-            <h6 class="flex justify-between mb-1" tooltipPosition="top"
-                appTooltip="{{info.fan2rpm > 0 ? 'Fan 1: ' : ''}}{{info.fanrpm}} RPM{{info.fan2rpm > 0 ? '<br>Fan 2: ' + info.fan2rpm + ' RPM' : ''}}">
-
-              @if (info.fan2rpm > 0) {
-                Fan Speeds
-              } @else {
-                Fan Speed
-              }
-
-              <span>{{info.fanspeed.toFixed(1)}} %</span>
-            </h6>
-            <app-progressbar [value]="info.fanspeed"></app-progressbar>
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <!-- Pool -->
-    <div class="grid-stack-item" gs-id="pool">
-      <div class="grid-stack-item-content">
-        @if (activePoolUser) {
-          <div class="card">
-            <div class="flex flex-nowrap justify-between relative">
-              <h4 class="font-medium">
-                Pool
-                @if ((quickLink$ | async); as quickLink) {
-                  <a
-                    [href]="quickLink"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    class="ml-1 text-white"
-                    [attr.aria-label]="'Open pool dashboard in new tab'"
-                    appTooltip="Open pool dashboard"
-                    tooltipPosition="top"
-                  >
-                    <i class="pi pi-external-link text-base text-primary"></i>
-                  </a>
-                }
-              </h4>
-              <app-dropdown
-                [ngModel]="activePoolLabel"
-                (ngModelChange)="activePoolLabel = $event; onPoolChange({value: $event})"
-                [ngModelOptions]="{standalone: true}"
-                [options]="(pools$ | async) ?? []"
-                class="w-28 text-sm">
-              </app-dropdown>
-            </div>
-
-            <div class="flex flex-nowrap">
-              <div class="w-24 shrink-0 text-secondary">
-                <span>URL</span>
-              </div>
-              <div>
-                <tooltip-text-icon
-                  text="{{ activePoolURL }}:{{activePoolPort}}"
-                  tooltip="{{ info.poolConnectionInfo }}"
-                />
-              </div>
-            </div>
-
-            <div class="flex flex-nowrap items-baseline">
-              <div class="w-24 shrink-0 text-secondary">
-                User
-              </div>
-
-              <div appTooltip="{{ activePoolUser }}" tooltipPosition="top" sensitive-data>
-                <span class="font-mono font-bold text-base">{{ activePoolUserAddressPart | address }}</span>{{ activePoolUserSuffixPart }}
-              </div>
-            </div>
-
-            <div class="flex flex-nowrap">
-              <div class="w-24 shrink-0 text-secondary">
-                <tooltip-text-icon
-                  text="Time"
-                  tooltip="Time it takes for the pool to respond to a share"
-                />
-              </div>
-              @if (info.responseTime > 0) {
-                {{ info.responseTime | number:'1.1-1' }} ms
-                @if ((info.responseShareBatch ?? 0) > 1) {
-                  <span class="text-neutral-500" appTooltip="The pool acknowledged {{ info.responseShareBatch }} shares in one batch; the time reflects the most recent share, so it may include the pool's batching window" tooltipPosition="top">&nbsp;(batched ×{{ info.responseShareBatch }})</span>
-                }
-              } @else {
-                --
-              }
-            </div>
-            @if ((info.coinbaseOutputs?.length ?? 0) > 0) {
-              <div class="flex flex-nowrap">
-                @let percentage = payoutPercentage;
-                @if (percentage >= 95) {
-                  <div class="w-24 shrink-0 text-secondary">
-                    <tooltip-text-icon text="Fee" tooltip="Percentage of the bitcoin block reward that will be paid out to the pool if you find a block." />
-                  </div>
-                  <div [style.color]="percentage < 100 ? 'inherit' : 'green'">
-                    {{ 100 - percentage | number:'1.0-1' }}%
-                  </div>
-                } @else {
-                  <div class="w-24 shrink-0 text-secondary">
-                    <tooltip-text-icon text="Share" tooltip="Percentage of the bitcoin block reward that will be paid out to your address if you find a block." />
-                  </div>
-                  @if (percentage !== -1) {
-                    <div [style.color]="'red'">
-                      {{ percentage | number:'1.0-1' }}%
-                    </div>
-                  } @else {
-                    --
+            <div class="metric">
+              <h6>
+                <span>
+                  Voltage Regulator
+                  @if (info.vrTemp >= 105) {
+                    <strong class="text-red-500 text-sm ml-1">Danger: High Temperature</strong>
                   }
-                }
-              </div>
-            }
-            <div class="flex flex-nowrap">
-              <div class="w-24 shrink-0 text-secondary">
-                <span>Difficulty</span>
-              </div>
-              @if (info.poolDifficulty > 0) {
-                {{ info.poolDifficulty }}
-              } @else {
-                --
-              }
-            </div>
-            <div class="flex flex-nowrap">
-              <div class="w-24 shrink-0 text-neutral-500">
-                <span>Mode</span>
-              </div>
-              <div>{{ activePoolProtocol }}</div>
-            </div>
-          </div>
-        }
-      </div>
-    </div>
-
-    <!-- Block Header -->
-    <div class="grid-stack-item" gs-id="blockheader">
-      <div class="grid-stack-item-content">
-        <div class="card">
-          <h4 class="whitespace-nowrap overflow-hidden text-ellipsis font-medium">
-            Block Header
-            <i class="pi pi-arrow-down transition-opacity duration-500 ml-2 text-sm align-middle text-blue-500" [ngClass]="{'opacity-100': flashWorkReceived, 'opacity-0': !flashWorkReceived}" appTooltip="Work Received" tooltipPosition="top"></i>
-            @if (info.blockSignals && info.blockSignals.length > 0) {
-              <span class="align-bottom ml-2">
-                @for (signal of info.blockSignals; track signal) {
-                  <span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-semibold bg-green-500 text-white ml-1">{{ signal }}</span>
-                }
-              </span>
-            }
-          </h4>
-
-          <div class="flex flex-nowrap">
-            <div class="w-24 shrink-0 text-secondary">
-              <span>Height</span>
-            </div>
-            <div>
-              {{ info.blockHeight }}
-            </div>
-          </div>
-
-          <div class="flex flex-nowrap">
-            <div class="w-24 shrink-0 text-secondary">
-              <span>Difficulty</span>
-            </div>
-            @if (info.networkDifficulty) {
-              <div class="cursor-pointer" appTooltip="{{info.networkDifficulty | number:'1.0-0'}}" tooltipPosition="bottom">
-                {{ info.networkDifficulty | diffSuffix }}
-              </div>
-            }
-          </div>
-
-          <div class="flex flex-nowrap items-baseline">
-            <div class="w-24 shrink-0 text-secondary">
-              <span>Scriptsig</span>
-            </div>
-            <div class="font-mono text-sm">
-              {{ info.scriptsig }}
-            </div>
-          </div>
-          @if ((info.coinbaseOutputs?.length ?? 0) > 0) {
-            <div class="flex flex-nowrap justify-between">
-              <div class="w-24 shrink-0 text-secondary">
-                <tooltip-text-icon text="Value" tooltip="Total value of transaction outputs in BTC. For non-bitcoin chains, disable 'Decode Coinbase Tx' in Advanced Pool Options." />
-              </div>
-              @if (info.coinbaseValueTotalSatoshis && info.coinbaseValueTotalSatoshis > 0) {
-                {{ info.coinbaseValueTotalSatoshis | sats }}
-              }
-            </div>
-            <div class="flex flex-nowrap items-baseline">
-              <div class="w-24 shrink-0 text-secondary">
-                <span>Outputs</span>
-              </div>
-              <div class="w-full">
-                @for (output of info.coinbaseOutputs; track output; let i = $index) {
-                  <div class="flex justify-between">
-                    @if (output.value > 0) {
-                      @if (output.address === activePoolUserAddressPart) {
-                        <span><span class="font-mono text-sm font-bold" appTooltip="Your payout address" tooltipPosition="top" sensitive-data>{{ output.address | address }}</span>&nbsp;<i class="pi pi-star-fill text-xs"></i></span>
-                      } @else {
-                        <span class="font-mono text-sm" appTooltip="{{ output.address }}" tooltipPosition="top">{{ output.address | address }}</span>
-                      }
-                      <span class="text-sm">{{ output.value | sats }}</span>
-                    } @else {
-                      <span class="font-mono text-xs">{{ output.address }}</span>
-                    }
-                  </div>
-                }
-              </div>
-            </div>
-          } @else {
-            <div class="flex flex-nowrap items-baseline">
-              <div class="w-24 shrink-0 text-secondary">
-                Amount
-              </div>
-              @if (info.coinbaseValueTotalSatoshis && info.coinbaseValueTotalSatoshis > 0) {
-                {{ info.coinbaseValueTotalSatoshis / 100_000_000 }}
-              }
+                </span>
+                <span class="val">{{info.vrTemp}} °C</span>
+              </h6>
+              <ng-container *ngTemplateOutlet="bar; context: { value: (info.vrTemp / 120) * 100, tone: info.vrTemp >= 105 ? 'blue danger' : 'blue' }" />
             </div>
           }
         </div>
-      </div>
-    </div>
 
-    <!-- Hashrate Registers -->
-    <div class="grid-stack-item" gs-id="registers">
-      <div class="grid-stack-item-content">
-        <div class="card">
-          <h4 class="whitespace-nowrap overflow-hidden text-ellipsis font-medium">Hashrate Registers</h4>
+        <!-- Fan -->
+        <div class="hw-sec">
+          <span class="card-title">Fan</span>
 
-          @if (asicsAmount; as asicAmount) {
-            <table class="heatmap text-{{asicAmount <= 2 ? 'sm' : 'xs'}} w-full">
+          <div class="metric">
+            <h6>
+              {{ info.fan2rpm > 0 ? 'Fan Speeds' : 'Fan Speed' }}
+              <span class="val">{{info.fanspeed.toFixed(1)}} %</span>
+            </h6>
+            <ng-container *ngTemplateOutlet="bar; context: { value: info.fanspeed, tone: '' }" />
+          </div>
+
+          <div class="flex justify-between text-sm text-secondary">
+            <span>Fan 1</span>
+            <span>{{info.fanrpm}} RPM</span>
+          </div>
+          @if (info.fan2rpm > 0) {
+            <div class="flex justify-between text-sm text-secondary">
+              <span>Fan 2</span>
+              <span>{{info.fan2rpm}} RPM</span>
+            </div>
+          }
+        </div>
+
+        <!-- Hashrate Registers (diagnostics, collapsed by default) -->
+        @if (asicsAmount; as asicAmount) {
+          <details class="hw-sec registers">
+            <summary class="cursor-pointer text-secondary text-sm">Hashrate Registers (diagnostics)</summary>
+            <table class="heatmap text-xs w-full mt-2">
               <thead>
                 <tr>
                   @if (asicAmount > 1) {
@@ -616,7 +508,6 @@
                     @for (domain of asic?.domains; track trackByIndex($index, domain)) {
                       <td
                         [style.--lightness]="getHeatmapLightness(domain, info.expectedHashrate)"
-                        [style.height]="(asicAmount <= 2 ? '2rem' : null)"
                         class="heatmap-cell">
                         <span class="text-xs">{{ domain | hashSuffix }}</span>
                       </td>
@@ -625,55 +516,219 @@
                 }
               </tbody>
             </table>
-          }
-        </div>
+          </details>
+        }
       </div>
     </div>
 
-    <!-- misc -->
-    <div class="grid-stack-item" gs-id="misc">
-      <div class="grid-stack-item-content">
-        <div class="card">
-          <h4 class="white-space-nowrap overflow-hidden text-overflow-ellipsis font-medium">Misc</h4>
+    <!-- Dual pool: one row per pool, Pool card + Block Header card (same layout as solo) -->
+    @if (dualPoolActive) {
+      @for (s of poolStats; track s.slot) {
+        <div class="card" [ngClass]="s.slot === 0 ? 'area-pool' : 'area-pool2'">
+          <ng-container *ngTemplateOutlet="dualPoolInfo; context: { s: s }" />
+        </div>
+        <div class="card" [ngClass]="s.slot === 0 ? 'area-block' : 'area-block2'">
+          <ng-container *ngTemplateOutlet="dualPoolBlock; context: { s: s }" />
+        </div>
+      }
+    } @else {
 
-          <div class="flex flex-nowrap mb-1">
-            <div class="w-24 shrink-0 text-secondary">
-              <span>Uptime</span>
-            </div>
-            <div>
-              <span>{{ info.uptimeSeconds | dateAgo: { intervals: 2, strict:true, short:false } }}</span>
-            </div>
+    <!-- Pool -->
+    @if (activePoolUser) {
+      <div class="card area-pool">
+        <div class="flex flex-nowrap justify-between items-center relative mb-1">
+          <span class="card-title !mb-0">
+            Pool
+            @if ((quickLink$ | async); as quickLink) {
+              <a
+                [href]="quickLink"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="ml-1 text-white"
+                [attr.aria-label]="'Open pool dashboard in new tab'"
+                appTooltip="Open pool dashboard"
+                tooltipPosition="top"
+              >
+                <i class="pi pi-external-link text-base text-primary"></i>
+              </a>
+            }
+          </span>
+          <app-dropdown
+            [ngModel]="activePoolLabel"
+            (ngModelChange)="activePoolLabel = $event; onPoolChange({value: $event})"
+            [ngModelOptions]="{standalone: true}"
+            [options]="(pools$ | async) ?? []"
+            class="w-28 text-sm">
+          </app-dropdown>
+        </div>
+
+        <div class="flex flex-nowrap">
+          <div class="w-24 shrink-0 text-secondary">
+            <span>URL</span>
+          </div>
+          <div class="min-w-0 break-all">
+            <tooltip-text-icon
+              text="{{ activePoolURL }}:{{activePoolPort}}"
+              tooltip="{{ info.poolConnectionInfo }}"
+            />
+          </div>
+        </div>
+
+        <div class="flex flex-nowrap items-baseline">
+          <div class="w-24 shrink-0 text-secondary">
+            User
           </div>
 
-          @if (info.totalUptimeSeconds) {
-            <div class="flex flex-nowrap mb-1">
-              <div class="w-24 shrink-0 text-secondary">
-                <span>Total Uptime</span>
-              </div>
-              <div>
-                <span>{{ info.totalUptimeSeconds | dateAgo: { intervals: 2, strict:true, short:false } }}</span>
-              </div>
-            </div>
-          }
+          <div class="min-w-0 break-all" appTooltip="{{ activePoolUser }}" tooltipPosition="top" sensitive-data>
+            <span class="font-mono font-bold text-base">{{ activePoolUserAddressPart | address }}</span>{{ activePoolUserSuffixPart }}
+          </div>
+        </div>
 
-          @if (info.totalLog2Work) {
-            <div class="flex flex-nowrap">
-              <div class="w-24 shrink-0 text-secondary">
-                <tooltip-text-icon
-                  text="Hashes"
-                  tooltip="Approximate number of your total accumulated hashes (personal mining effort)."
-                />
-              </div>
-              <div>
-                <span class="cursor-pointer font-medium" appTooltip="{{info.totalHashes | number}} total hashes" tooltipPosition="bottom">
-                  2<sup class="leading-none align-baseline relative -top-[0.4em]">{{info.totalLog2Work | number:'1.6-6'}}</sup>
-                </span>
-              </div>
-            </div>
+        <div class="flex flex-nowrap">
+          <div class="w-24 shrink-0 text-secondary">
+            <tooltip-text-icon
+              text="Time"
+              tooltip="Time it takes for the pool to respond to a share"
+            />
+          </div>
+          @if (info.responseTime > 0) {
+            {{ info.responseTime | number:'1.1-1' }} ms
+            @if ((info.responseShareBatch ?? 0) > 1) {
+              <span class="text-neutral-500" appTooltip="The pool acknowledged {{ info.responseShareBatch }} shares in one batch; the time reflects the most recent share, so it may include the pool's batching window" tooltipPosition="top">&nbsp;(batched ×{{ info.responseShareBatch }})</span>
+            }
+          } @else {
+            --
           }
         </div>
+        @if ((info.coinbaseOutputs?.length ?? 0) > 0) {
+          <div class="flex flex-nowrap">
+            @let percentage = payoutPercentage;
+            @if (percentage >= 95) {
+              <div class="w-24 shrink-0 text-secondary">
+                <tooltip-text-icon text="Fee" tooltip="Percentage of the bitcoin block reward that will be paid out to the pool if you find a block." />
+              </div>
+              <div [style.color]="percentage < 100 ? 'inherit' : 'green'">
+                {{ 100 - percentage | number:'1.0-1' }}%
+              </div>
+            } @else {
+              <div class="w-24 shrink-0 text-secondary">
+                <tooltip-text-icon text="Share" tooltip="Percentage of the bitcoin block reward that will be paid out to your address if you find a block." />
+              </div>
+              @if (percentage !== -1) {
+                <div [style.color]="'red'">
+                  {{ percentage | number:'1.0-1' }}%
+                </div>
+              } @else {
+                --
+              }
+            }
+          </div>
+        }
+        <div class="flex flex-nowrap">
+          <div class="w-24 shrink-0 text-secondary">
+            <span>Difficulty</span>
+          </div>
+          @if (info.poolDifficulty > 0) {
+            {{ info.poolDifficulty }}
+          } @else {
+            --
+          }
+        </div>
+        <div class="flex flex-nowrap">
+          <div class="w-24 shrink-0 text-neutral-500">
+            <span>Mode</span>
+          </div>
+          <div>{{ activePoolProtocol }}</div>
+        </div>
       </div>
+    }
+
+    <!-- Block Header -->
+    <div class="card area-block">
+      <span class="card-title">
+        Block Header
+        <i class="pi pi-arrow-down transition-opacity duration-500 ml-2 text-sm align-middle text-blue-500" [ngClass]="{'opacity-100': flashWorkReceived, 'opacity-0': !flashWorkReceived}" appTooltip="Work Received" tooltipPosition="top"></i>
+        @if (info.blockSignals && info.blockSignals.length > 0) {
+          <span class="align-bottom ml-2">
+            @for (signal of info.blockSignals; track signal) {
+              <span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-semibold bg-green-500 text-white ml-1">{{ signal }}</span>
+            }
+          </span>
+        }
+      </span>
+
+      <div class="flex flex-nowrap">
+        <div class="w-24 shrink-0 text-secondary">
+          <span>Height</span>
+        </div>
+        <div>
+          {{ info.blockHeight }}
+        </div>
+      </div>
+
+      <div class="flex flex-nowrap">
+        <div class="w-24 shrink-0 text-secondary">
+          <span>Difficulty</span>
+        </div>
+        @if (info.networkDifficulty) {
+          <div class="cursor-pointer" appTooltip="{{info.networkDifficulty | number:'1.0-0'}}" tooltipPosition="bottom">
+            {{ info.networkDifficulty | diffSuffix }}
+          </div>
+        }
+      </div>
+
+      <div class="flex flex-nowrap items-baseline">
+        <div class="w-24 shrink-0 text-secondary">
+          <span>Scriptsig</span>
+        </div>
+        <div class="font-mono text-sm min-w-0 break-all">
+          {{ info.scriptsig }}
+        </div>
+      </div>
+      @if ((info.coinbaseOutputs?.length ?? 0) > 0) {
+        <div class="flex flex-nowrap justify-between">
+          <div class="w-24 shrink-0 text-secondary">
+            <tooltip-text-icon text="Value" tooltip="Total value of transaction outputs in BTC. For non-bitcoin chains, disable 'Decode Coinbase Tx' in Advanced Pool Options." />
+          </div>
+          @if (info.coinbaseValueTotalSatoshis && info.coinbaseValueTotalSatoshis > 0) {
+            {{ info.coinbaseValueTotalSatoshis | sats }}
+          }
+        </div>
+        <div class="flex flex-nowrap items-baseline">
+          <div class="w-24 shrink-0 text-secondary">
+            <span>Outputs</span>
+          </div>
+          <div class="w-full outputs">
+            @for (output of info.coinbaseOutputs; track output; let i = $index) {
+              <div class="flex justify-between">
+                @if (output.value > 0) {
+                  @if (output.address === activePoolUserAddressPart) {
+                    <span><span class="font-mono text-sm font-bold" appTooltip="Your payout address" tooltipPosition="top" sensitive-data>{{ output.address | address }}</span>&nbsp;<i class="pi pi-star-fill text-xs"></i></span>
+                  } @else {
+                    <span class="font-mono text-sm" appTooltip="{{ output.address }}" tooltipPosition="top">{{ output.address | address }}</span>
+                  }
+                  <span class="text-sm">{{ output.value | sats }}</span>
+                } @else {
+                  <span class="font-mono text-xs">{{ output.address }}</span>
+                }
+              </div>
+            }
+          </div>
+        </div>
+      } @else {
+        <div class="flex flex-nowrap items-baseline">
+          <div class="w-24 shrink-0 text-secondary">
+            Amount
+          </div>
+          @if (info.coinbaseValueTotalSatoshis && info.coinbaseValueTotalSatoshis > 0) {
+            {{ info.coinbaseValueTotalSatoshis / 100_000_000 }}
+          }
+        </div>
+      }
     </div>
+
+    }
+
   </div>
 
   @if (info.showNewBlock) {

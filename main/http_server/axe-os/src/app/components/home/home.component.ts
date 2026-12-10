@@ -29,7 +29,6 @@ type PoolLabel = 'Primary' | 'Fallback';
 type ProtocolLabel = 'SV2 Standard Channel' | 'SV2 Extended Channel';
 type MessageType =
   | 'SYSTEM_INFO_ERROR'
-  | 'MINING_PAUSED'
   | 'DEVICE_OVERHEAT'
   | 'POWER_FAULT'
   | 'FREQUENCY_LOW'
@@ -43,6 +42,43 @@ interface ISystemMessage {
   severity: 'error' | 'warn' | 'info';
   text: string;
 }
+// Dual pool stats as delivered by /api/system/info (poolStats[]). Typed locally so the
+// dashboard compiles before/without `npm run generate:api`.
+export interface IPoolStat {
+  slot: number;                 // 0 = A, 1 = B
+  poolIndex: number;
+  connected: number | boolean;
+  hasWork: number | boolean;
+  url?: string;
+  port?: number;
+  user?: string;
+  connectionInfo?: string;
+  lastError?: string;
+  reconnects?: number;
+  effectiveBalance?: number;    // share of jobs actually sent, %
+  jobsSent?: number;
+  sharesAccepted: number;
+  sharesRejected: number;
+  sharesPending?: number;
+  sharesRejectedReasons?: Array<{ message: string; count: number }>;
+  responseTime?: number;
+  responseTimeMin?: number;
+  responseTimeMax?: number;
+  poolDifficulty?: number;
+  bestSessionDiff?: number;
+  versionMask?: string;
+  versionRollingOk?: number | boolean;
+  block?: {
+    height?: number;
+    networkDifficulty?: number;
+    scriptsig?: string;
+    coinbaseValueTotalSatoshis?: number;
+    coinbaseValueUserSatoshis?: number;
+    coinbaseOutputs?: Array<{ address: string; value: number }>;
+    signals?: string[];
+  };
+}
+
 interface ISystemInfoError {
   duration: number;
   startTime: number | null;
@@ -53,7 +89,13 @@ const HOME_CHART_HIDDEN_SENSORS = 'HOME_CHART_HIDDEN_SENSORS';
 const DASHBOARD_LAYOUT_KEY = 'DASHBOARD_LAYOUT_V1';
 const HIDDEN_WIDGETS_KEY = 'DASHBOARD_HIDDEN_WIDGETS';
 const DEFAULT_CELL_HEIGHT = 40;
-const DEFAULT_HIDDEN_SENSORS = new Set(['hashrate_1m', 'hashrate_10m', 'hashrate_1h', 'vrTemp', 'none']);
+const DEFAULT_HIDDEN_SENSORS = new Set(['none']);
+
+// Averages are already shown in the Hashrate card -> not part of the chart (and not requested from the device)
+const EXCLUDED_CHART_LABELS = new Set(['hashrate_1m', 'hashrate_10m', 'hashrate_1h', 'asicTemp2', 'asic_temp2', 'asicTemp3', 'asicTemp4']);
+function chartLabelsForUnit(unit: string): string[] {
+  return (ChartUnitGroups.find(g => g.value === unit)?.labels || []).filter(l => !EXCLUDED_CHART_LABELS.has(l));
+}
 
 const WIDGET_DEFAULTS: WidgetDef[] = [
   { id: 'hashrate',    label: 'Hashrate',            x: 0, y: 0,   w: 3,  h: 5,  minW: 2, minH: 3 },
@@ -186,8 +228,43 @@ export class HomeComponent implements OnInit, OnDestroy {
   public activePoolUserAddressPart: string = '';
   public activePoolUserSuffixPart: string = '';
   public sortedRejectionReasons: Array<{ message: string; count: number; percentage: number }> = [];
+  public rejectedPercentage = 0;
+  public rejectedTooltip = '';
+  public rejectedLabel = 'rejected';
   public networkDifficultyPercentage: string = '0';
   public payoutPercentage: number = -1;
+  public dualPoolActive: boolean = false;
+  public poolBalance: number = 50;
+  public poolStats: IPoolStat[] = [];
+  // "Decode Coinbase Tx" per configured pool id, so the dual pool cards can hide the payout
+  // rows for chains where the coinbase is not decoded (non-bitcoin pools).
+  public poolDecodeCoinbase: Record<number, boolean> = {};
+  // Bar scales and warning levels (hardware column)
+  // Power bar: full scale = device power limit reported by the firmware, warning from 90 %
+  public get powerScale(): number { return this.maxPower > 0 ? this.maxPower : 30; } // W
+  public get powerWarn(): number { return this.powerScale * 0.9; }                   // W
+  public readonly tempWarn = 70;         // °C, orange bar
+  public readonly tempDanger = 73;       // °C, red bar + red strip ("Danger: High Temperature")
+  public readonly frequencyScale = 1050; // MHz, minimum scale of the frequency bar
+
+  // Low input voltage limit: 11.2 V on a 12 V board (same ratio for other nominal voltages)
+  public get lowInputVoltage(): number {
+    return (this.nominalVoltage || 12) * (11.2 / 12);
+  }
+
+  // Input voltage bar: nominal - 1.5 V ... nominal + 0.5 V, so the interesting range is visible
+  public inputVoltagePct(v: number): number {
+    const nominal = this.nominalVoltage || 12;
+    const min = nominal - 1.5;
+    const max = nominal + 0.5;
+    return ((v - min) / (max - min)) * 100;
+  }
+
+  public clampPct(v: number): number {
+    if (v === null || v === undefined || isNaN(v)) return 0;
+    return Math.min(100, Math.max(0, v));
+  }
+
   public chartDataSources: { name: string; value: string }[] = [];
   private lastHasVrTemp = false;
   private lastHasAsicTemp2 = false;
@@ -242,7 +319,8 @@ export class HomeComponent implements OnInit, OnDestroy {
 
   ngOnInit(): void {
     this.dashboardEditService.widgetDefs = this.widgetDefs;
-    this.dashboardEditService.isActive$.next(true);
+    // Fixed layout: dashboard edit mode (Gridstack) is not used, so it stays inactive
+    this.dashboardEditService.isActive$.next(false);
 
     this.dashboardEditService.editMode$
       .pipe(takeUntil(this.destroy$))
@@ -293,6 +371,7 @@ export class HomeComponent implements OnInit, OnDestroy {
     }
 
     this.form = this.fb.group(parsedConfig);
+    this.form.patchValue({ chartY1Unit: 'hashrate', chartY2Unit: 'temperature' }, { emitEvent: false });
 
     this.form.valueChanges.subscribe(() => {
       this.storageService.setItem(HOME_CHART_DATA_SOURCES, JSON.stringify(this.form.getRawValue()));
@@ -523,7 +602,7 @@ export class HomeComponent implements OnInit, OnDestroy {
     yAxisID: 'y' | 'y2'
   ): any[] {
     const unit = this.form?.get(formControlName)?.value;
-    const labels = ChartUnitGroups.find(g => g.value === unit)?.labels || [];
+    const labels = chartLabelsForUnit(unit);
 
     return labels.filter(label => this.isSensorSupported(label, this.latestInfo)).map((labelKey, index) => {
       const label = chartLabelValue(labelKey) || labelKey;
@@ -785,8 +864,8 @@ export class HomeComponent implements OnInit, OnDestroy {
     this.isStatsLoaded = false;
     const y1Unit = this.form.get('chartY1Unit')?.value;
     const y2Unit = this.form.get('chartY2Unit')?.value;
-    const y1Labels = ChartUnitGroups.find(g => g.value === y1Unit)?.labels || [];
-    const y2Labels = ChartUnitGroups.find(g => g.value === y2Unit)?.labels || [];
+    const y1Labels = chartLabelsForUnit(y1Unit);
+    const y2Labels = chartLabelsForUnit(y2Unit);
     const allLabels = Array.from(new Set([...y1Labels, ...y2Labels]));
 
     // load previous data
@@ -929,7 +1008,7 @@ export class HomeComponent implements OnInit, OnDestroy {
         this.nominalVoltage = info.nominalVoltage || 5;
         this.maxTemp = Math.max(75, info.temp || 0, info.temp2 || 0, info.temptarget || 0);
         this.maxRpm = Math.max(7000, info.fanrpm || 0, info.fan2rpm || 0);
-        this.maxFrequency = Math.max(800, info.actualFrequency || info.frequency || 0);
+        this.maxFrequency = Math.max(this.frequencyScale, info.actualFrequency || info.frequency || 0);
         this.statsLimit = info.statsLimit || 720;
 
         // Pre-compute values for template performance
@@ -946,6 +1025,19 @@ export class HomeComponent implements OnInit, OnDestroy {
         this.expectedEfficiency = this.calculateEfficiency(info, 'expectedHashrate');
         this.networkDifficultyPercentage = this.getNetworkDifficultyPercentage(info);
         this.payoutPercentage = this.getPayoutPercentage(info);
+
+        const anyInfo = info as any;
+        this.dualPoolActive = !!anyInfo.isDualPoolActive && Array.isArray(anyInfo.poolStats) && anyInfo.poolStats.length >= 2;
+        this.poolBalance = anyInfo.poolBalance ?? 50;
+        this.poolStats = this.dualPoolActive ? anyInfo.poolStats : [];
+
+        const decodeMap: Record<number, boolean> = {};
+        for (const pool of (anyInfo.pools ?? [])) {
+          if (typeof pool?.id === 'number') {
+            decodeMap[pool.id] = !!pool.stratumDecodeCoinbase;
+          }
+        }
+        this.poolDecodeCoinbase = decodeMap;
 
         const isFallbackPool = !!info.isUsingFallbackStratum;
         this.activePoolLabel = isFallbackPool ? 'Fallback' : 'Primary';
@@ -972,6 +1064,22 @@ export class HomeComponent implements OnInit, OnDestroy {
             percentage: totalShares > 0 ? (reason.count / totalShares) * 100 : 0
           }));
 
+        // Shares card: all rejections as one line, the single reasons go into the tooltip
+        // (the pool cards below already show the rejections per pool)
+        this.rejectedPercentage = totalShares > 0 ? (info.sharesRejected / totalShares) * 100 : 0;
+        this.rejectedTooltip = this.sortedRejectionReasons
+          .map(r => {
+            const explanation = this.getRejectionExplanation(r.message);
+            return `${r.count}× ${r.message} (${r.percentage.toFixed(2)} %)` + (explanation ? ` – ${explanation}` : '');
+          })
+          .join(' · ');
+        // Label by kind: "stale" when every rejection is a stale share (stale, stale-prevblk, ...),
+        // otherwise the generic "rejected"
+        const reasons = info.sharesRejectedReasons ?? [];
+        this.rejectedLabel = reasons.length > 0 && reasons.every(r => /stale/i.test(r.message))
+          ? 'stale'
+          : 'rejected';
+
         // Only collect and update chart data if there's no power fault
         // and at most once every second, AND after stats are loaded to maintain order
         const now = new Date().getTime();
@@ -980,8 +1088,8 @@ export class HomeComponent implements OnInit, OnDestroy {
 
           const y1Unit = this.form.get('chartY1Unit')?.value;
           const y2Unit = this.form.get('chartY2Unit')?.value;
-          const y1Labels = ChartUnitGroups.find(g => g.value === y1Unit)?.labels || [];
-          const y2Labels = ChartUnitGroups.find(g => g.value === y2Unit)?.labels || [];
+          const y1Labels = chartLabelsForUnit(y1Unit);
+          const y2Labels = chartLabelsForUnit(y2Unit);
 
           this.dataLabel.push(now);
           this.hashrateData.push(info.hashRate || 0);
@@ -1047,8 +1155,8 @@ export class HomeComponent implements OnInit, OnDestroy {
         formatted.power = parseFloat(formatted.power.toFixed(1));
         formatted.voltage = parseFloat(formatted.voltage.toFixed(1));
         formatted.current = parseFloat(formatted.current.toFixed(1));
-        formatted.coreVoltageActual = parseFloat(formatted.coreVoltageActual.toFixed(2));
-        formatted.coreVoltage = parseFloat(formatted.coreVoltage.toFixed(2));
+        formatted.coreVoltageActual = parseFloat(formatted.coreVoltageActual.toFixed(3));
+        formatted.coreVoltage = parseFloat(formatted.coreVoltage.toFixed(3));
         formatted.temp = parseFloat(formatted.temp.toFixed(1));
         formatted.temp2 = parseFloat(formatted.temp2.toFixed(1));
         formatted.responseTime = parseFloat(formatted.responseTime.toFixed(1));
@@ -1184,6 +1292,27 @@ export class HomeComponent implements OnInit, OnDestroy {
     return index;
   }
 
+  /** Share of the coinbase value that goes to the user's address, in %, or -1 if unknown. */
+  public poolPayoutPercentage(s: IPoolStat): number {
+    const total = s.block?.coinbaseValueTotalSatoshis;
+    if (!total) return -1;
+    return (s.block?.coinbaseValueUserSatoshis ?? 0) / total * 100;
+  }
+
+  /** True when "Decode Coinbase Tx" is enabled for this pool, so payout rows carry real data. */
+  public poolDecodesCoinbase(s: IPoolStat): boolean {
+    return this.poolDecodeCoinbase[s.poolIndex] !== false;
+  }
+
+  /** Version rolling warning: pool is delivering work but the ASIC cannot roll the version bits. */
+  public versionRollingWarning(s: IPoolStat): boolean {
+    return !!s.hasWork && !s.versionRollingOk;
+  }
+
+  public poolLetter(s: IPoolStat): string {
+    return s.slot === 0 ? 'A' : 'B';
+  }
+
   getPayoutPercentage(info: ISystemInfo) {
     if (info.coinbaseValueTotalSatoshis) {
       return (info.coinbaseValueUserSatoshis ?? 0) / info.coinbaseValueTotalSatoshis * 100;
@@ -1217,7 +1346,6 @@ export class HomeComponent implements OnInit, OnDestroy {
     };
 
     updateMessage(!!systemInfoError.duration, 'SYSTEM_INFO_ERROR', 'error', `Unable to reach the device for ${DateAgoPipe.transform(systemInfoError.duration, { strict: true })}`);
-    updateMessage(!!(info as any).miningPaused, 'MINING_PAUSED', 'warn', 'Mining is paused');
     updateMessage(!!info.overheat_mode, 'DEVICE_OVERHEAT', 'error', 'Device has overheated - See settings');
     updateMessage(!!info.power_fault, 'POWER_FAULT', 'error', `${info.power_fault} Check your Power Supply.`);
     updateMessage(!!info.hardware_fault, 'HARDWARE_FAULT', 'error', `${info.hardware_fault}`);
@@ -1302,8 +1430,8 @@ export class HomeComponent implements OnInit, OnDestroy {
     this.chartDatasets = {};
     const y1Unit = this.form.get('chartY1Unit')?.value;
     const y2Unit = this.form.get('chartY2Unit')?.value;
-    const y1Labels = ChartUnitGroups.find(g => g.value === y1Unit)?.labels || [];
-    const y2Labels = ChartUnitGroups.find(g => g.value === y2Unit)?.labels || [];
+    const y1Labels = chartLabelsForUnit(y1Unit);
+    const y2Labels = chartLabelsForUnit(y2Unit);
     for (const label of y1Labels) this.chartDatasets[label] = [];
     for (const label of y2Labels) this.chartDatasets[label] = [];
     this.rebuildChartDatasets();
@@ -1312,8 +1440,8 @@ export class HomeComponent implements OnInit, OnDestroy {
   private updateChart(info?: ISystemInfo, forceScaleUpdate: boolean = false) {
     const y1Unit = this.form.get('chartY1Unit')?.value;
     const y2Unit = this.form.get('chartY2Unit')?.value;
-    const y1Labels = ChartUnitGroups.find(g => g.value === y1Unit)?.labels || [];
-    const y2Labels = ChartUnitGroups.find(g => g.value === y2Unit)?.labels || [];
+    const y1Labels = chartLabelsForUnit(y1Unit);
+    const y2Labels = chartLabelsForUnit(y2Unit);
 
     this.chartOptions.scales.y.display = (y1Unit !== 'none');
     this.chartOptions.scales.y2.display = (y2Unit !== 'none');

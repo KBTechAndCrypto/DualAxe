@@ -18,6 +18,7 @@
 #include "scoreboard.h"
 #include "cJSON.h"
 #include "utils.h"
+#include "dual_pool.h"
 
 #define NVS_CONFIG_NAMESPACE "main"
 #define NVS_STR_LIMIT (4000 - 1) // See nvs_set_str
@@ -59,6 +60,8 @@ static Settings settings[NVS_CONFIG_COUNT] = {
     [NVS_CONFIG_PRIMARY_POOL_INDEX]                    = {.nvs_key_name = "prim_idx",        .type = TYPE_U16,   .default_value = {.u16 = 0},                                           .rest_name = "primaryPoolIndex",                   .min = 0,  .max = MAX_POOLS - 1},
     [NVS_CONFIG_SECONDARY_POOL_INDEX]                  = {.nvs_key_name = "sec_idx",         .type = TYPE_U16,   .default_value = {.u16 = 1},                                           .rest_name = "secondaryPoolIndex",                 .min = 0,  .max = MAX_POOLS - 1},
     [NVS_CONFIG_USE_FALLBACK_STRATUM]                  = {.nvs_key_name = "usefbstartum",    .type = TYPE_BOOL,                                                                         .rest_name = "useFallbackStratum",                 .min = 0,  .max = 1},
+    [NVS_CONFIG_DUAL_POOL]                             = {.nvs_key_name = "dual_pool",       .type = TYPE_BOOL,                                                                         .rest_name = "dualPool",                           .min = 0,  .max = 1},
+    [NVS_CONFIG_POOL_BALANCE]                          = {.nvs_key_name = "pool_balance",    .type = TYPE_U16,   .default_value = {.u16 = DUAL_POOL_BALANCE_DEFAULT},                   .rest_name = "poolBalance",                        .min = DUAL_POOL_BALANCE_MIN, .max = DUAL_POOL_BALANCE_MAX},
 
     [NVS_CONFIG_ASIC_FREQUENCY]                        = {.nvs_key_name = "asicfrequency_f", .type = TYPE_FLOAT, .default_value = {.f   = CONFIG_ASIC_FREQUENCY},                       .rest_name = "frequency",                          .min = 1,  .max = UINT16_MAX},
     [NVS_CONFIG_ASIC_VOLTAGE]                          = {.nvs_key_name = "asicvoltage",     .type = TYPE_U16,   .default_value = {.u16 = CONFIG_ASIC_VOLTAGE},                         .rest_name = "coreVoltage",                        .min = 1,  .max = UINT16_MAX},

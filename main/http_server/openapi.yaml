@@ -112,6 +112,159 @@ components:
         count:
           type: integer
           description: Shares rejected for this reason
+    PoolStats:
+      type: object
+      description: Runtime statistics of one stratum connection (dual pool mode only)
+      required:
+        - slot
+        - poolIndex
+        - connected
+        - hasWork
+        - connectionInfo
+        - lastError
+        - reconnects
+        - effectiveBalance
+        - jobsSent
+        - sharesAccepted
+        - sharesRejected
+        - sharesPending
+        - sharesRejectedReasons
+        - responseTime
+        - responseTimeMin
+        - responseTimeMax
+        - poolDifficulty
+        - bestSessionDiff
+        - versionMask
+        - versionRollingOk
+        - block
+      properties:
+        slot:
+          type: integer
+          description: Connection slot (0 = pool A / primary, 1 = pool B / secondary)
+          enum: [0, 1]
+        poolIndex:
+          type: integer
+          description: Index of the configured pool served by this slot (see pools)
+        connected:
+          type: integer
+          description: Whether the miner is authorized on the pool (0=no, 1=yes)
+          enum: [0, 1]
+        hasWork:
+          type: integer
+          description: Whether the pool sent at least one job in the current connection (0=no, 1=yes)
+          enum: [0, 1]
+        url:
+          type: string
+          description: Configured stratum URL of this pool
+        port:
+          type: integer
+          description: Configured stratum port of this pool
+        user:
+          type: string
+          description: Configured stratum user of this pool (the password is never exposed)
+        connectionInfo:
+          type: string
+          description: Address family and TLS state of the connection, or "Not Connected"
+        lastError:
+          type: string
+          description: Last connection or authorization problem of this pool (empty if none)
+        reconnects:
+          type: integer
+          description: Number of connection losses since boot
+        effectiveBalance:
+          type: integer
+          description: Share of the jobs this pool currently receives in percent. Equals the configured balance while both pools have work, 100 if the other pool is down, 0 if this one is
+          minimum: 0
+          maximum: 100
+        jobsSent:
+          type: integer
+          description: Jobs sent to the ASIC for this pool since boot
+        sharesAccepted:
+          type: integer
+          description: Shares accepted by this pool
+        sharesRejected:
+          type: integer
+          description: Shares rejected by this pool
+        sharesPending:
+          type: integer
+          description: Shares submitted to this pool but not yet answered
+        sharesRejectedReasons:
+          type: array
+          description: Reason(s) this pool rejected shares
+          items:
+            $ref: '#/components/schemas/SharesRejectedReason'
+        responseTime:
+          type: number
+          description: Last share response time of this pool in ms
+        responseTimeMin:
+          type: number
+          description: Minimum share response time of this pool in ms
+        responseTimeMax:
+          type: number
+          description: Maximum share response time of this pool in ms
+        poolDifficulty:
+          type: number
+          description: Difficulty set by this pool
+        bestSessionDiff:
+          type: integer
+          description: Best share difficulty found for this pool since boot
+        versionMask:
+          type: string
+          description: Version rolling mask negotiated with this pool as 8 hex digits (00000000 if refused)
+          examples:
+            - "1fffe000"
+        versionRollingOk:
+          type: integer
+          description: Whether the pool granted version rolling (0=no, 1=yes). The chip has one mask for both pools, so a pool that refuses version rolling turns it off for both and the hashrate can drop. Show a warning when hasWork is 1 and this is 0
+          enum: [0, 1]
+        block:
+          type: object
+          description: Block header information decoded from the latest job of this pool
+          required:
+            - height
+            - networkDifficulty
+            - scriptsig
+            - coinbaseValueTotalSatoshis
+            - coinbaseValueUserSatoshis
+            - coinbaseOutputs
+            - signals
+          properties:
+            height:
+              type: integer
+              description: Block height (0 if unknown)
+            networkDifficulty:
+              type: integer
+              description: Network difficulty of the pool's chain
+            scriptsig:
+              type: string
+              description: Decoded coinbase scriptSig
+            coinbaseValueTotalSatoshis:
+              type: integer
+              description: Total coinbase value in satoshis
+            coinbaseValueUserSatoshis:
+              type: integer
+              description: Coinbase value paid to the configured payout address in satoshis
+            coinbaseOutputs:
+              type: array
+              description: Coinbase transaction outputs
+              items:
+                type: object
+                title: poolCoinbaseOutput
+                required:
+                  - value
+                  - address
+                properties:
+                  value:
+                    type: integer
+                    description: Output value in satoshis
+                  address:
+                    type: string
+                    description: Output address
+            signals:
+              type: array
+              description: Soft fork signals in this pool's block template
+              items:
+                type: string
     WifiNetwork:
       type: object
       required:
@@ -269,6 +422,9 @@ components:
         - overheat_mode
         - overclockEnabled
         - primaryPoolIndex
+        - dualPool
+        - poolBalance
+        - isDualPoolActive
         - secondaryPoolIndex
         - pools
         - poolConnectionInfo
@@ -491,6 +647,24 @@ components:
           type: integer
           description: Whether to serve files from the SPIFFS www partition instead of the embedded Web UI (0=embedded, 1=custom/SPIFFS)
           enum: [0, 1]
+        dualPool:
+          type: integer
+          description: Saved setting, mine primary and secondary pool simultaneously (0=single pool, 1=dual pool). Takes effect after a restart
+          enum: [0, 1]
+        poolBalance:
+          type: integer
+          description: Saved setting, share of the jobs for the primary pool (pool A) in percent in dual pool mode. The secondary pool gets the rest
+          minimum: 1
+          maximum: 99
+        isDualPoolActive:
+          type: integer
+          description: Whether dual pool mode is running. 0 if dualPool is off or the pool configuration is not usable for it (same pool twice, pool incomplete, Stratum V2)
+          enum: [0, 1]
+        poolStats:
+          type: array
+          description: Per-pool statistics, only present while dual pool mode is active. In dual pool mode the flat share and rejected reason fields are sums over both pools, responseTime is the latest answer of either pool, and poolDifficulty and the block header fields follow pool A
+          items:
+            $ref: '#/components/schemas/PoolStats'
         primaryPoolIndex:
           type: integer
           description: Index of the primary pool
@@ -819,6 +993,15 @@ components:
         useFallbackStratum:
           type: number
           description: Forces the use the fallback stratum pool
+        dualPool:
+          type: integer
+          description: Mine primary and secondary pool simultaneously (0=single pool, 1=dual pool). Both pools need URL, port and user, must differ and use Stratum V1, otherwise the request is rejected. Fallback is ignored in dual pool mode. Takes effect after a restart
+          enum: [0, 1]
+        poolBalance:
+          type: integer
+          description: Share of the jobs for the primary pool (pool A) in percent in dual pool mode, the secondary pool gets the rest
+          minimum: 1
+          maximum: 99
         primaryPoolIndex:
           type: integer
           description: Index of the primary pool

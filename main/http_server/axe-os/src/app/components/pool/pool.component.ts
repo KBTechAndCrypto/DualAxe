@@ -64,6 +64,11 @@ export class PoolComponent implements OnInit {
   ];
 
   public asicModel: string = '';
+  public dualPoolSupported: boolean = false;
+  // Fixed share difficulty of this ASIC, reported by the firmware as `asicDifficulty`.
+  // A pool difficulty below this value makes the pool count the hashrate too low, so new
+  // pools are pre-filled with it. 0 means the firmware did not report a value.
+  public asicDifficulty: number = 0;
 
   @Input() uri = '';
 
@@ -80,6 +85,9 @@ export class PoolComponent implements OnInit {
       .pipe(first(), this.loadingService.lockUIUntilComplete())
       .subscribe(info => {
         this.asicModel = info.ASICModel || '';
+        const anyInfo = info as any;
+        this.dualPoolSupported = anyInfo.dualPool !== undefined;
+        this.asicDifficulty = Number(anyInfo.asicDifficulty ?? 0) || 0;
 
         const poolsList = [...(info.pools || [])];
         
@@ -92,7 +100,7 @@ export class PoolComponent implements OnInit {
             stratumPort: 3333,
             stratumUser: '',
             stratumPassword: '',
-            stratumSuggestedDifficulty: 0,
+            stratumSuggestedDifficulty: this.asicDifficulty,
             stratumExtranonceSubscribe: false,
             stratumTLS: 0,
             stratumCert: '',
@@ -112,7 +120,7 @@ export class PoolComponent implements OnInit {
             stratumPort: 3333,
             stratumUser: '',
             stratumPassword: '',
-            stratumSuggestedDifficulty: 0,
+            stratumSuggestedDifficulty: this.asicDifficulty,
             stratumExtranonceSubscribe: false,
             stratumTLS: 0,
             stratumCert: '',
@@ -156,11 +164,17 @@ export class PoolComponent implements OnInit {
           });
         });
 
-        this.form = this.fb.group({
+        const formConfig: any = {
           primaryPoolIndex: [info.primaryPoolIndex, [Validators.required]],
           secondaryPoolIndex: [info.secondaryPoolIndex, [Validators.required]],
           pools: this.fb.array(poolsFormGroups)
-        });
+        };
+        // Dual pool settings are only part of the form if the firmware supports them
+        if (this.dualPoolSupported) {
+          formConfig.dualPool = [anyInfo.dualPool ? 1 : 0];
+          formConfig.poolBalance = [anyInfo.poolBalance ?? 50, [Validators.required, Validators.min(1), Validators.max(99)]];
+        }
+        this.form = this.fb.group(formConfig);
 
         for (let i = 0; i < poolsFormGroups.length; i++) {
           this.setupTlsValidationForIndex(i);
@@ -192,6 +206,22 @@ export class PoolComponent implements OnInit {
           this.previousSec = secVal;
         });
       });
+  }
+
+  /** True when "Dual Pool" is selected in the form. */
+  get isDual(): boolean {
+    return this.form?.get('dualPool')?.value === 1;
+  }
+
+  public setDualPool(value: number): void {
+    const control = this.form.get('dualPool');
+    if (!control || control.value === value) return;
+    control.setValue(value);
+    control.markAsDirty();
+  }
+
+  public get poolBalance(): number {
+    return Number(this.form?.get('poolBalance')?.value ?? 50);
   }
 
   get poolsArray(): FormArray {
@@ -270,7 +300,7 @@ export class PoolComponent implements OnInit {
         ]],
         stratumUser: ['', [Validators.required]],
         stratumPassword: [''],
-        stratumSuggestedDifficulty: [0, [Validators.required]],
+        stratumSuggestedDifficulty: [this.asicDifficulty, [Validators.required]],
         stratumExtranonceSubscribe: [false, [Validators.required]],
         stratumTLS: [0],
         stratumCert: [''],

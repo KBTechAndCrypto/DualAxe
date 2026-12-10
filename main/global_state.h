@@ -6,6 +6,7 @@
 #include "esp_partition.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "freertos/task.h"
 #include "freertos/portmacro.h"
 #include "power_management_task.h"
 #include "hashrate_monitor_task.h"
@@ -47,6 +48,10 @@ typedef struct PoolConfig
 #define MAX_BLOCK_SIGNAL_LEN 16
 #define MAX_POOLS 8
 
+// Dual pool mode mines on two pools at the same time. Slot 0 is pool A (the
+// primary pool index), slot 1 is pool B (the secondary pool index).
+#define MAX_POOL_SLOTS 2
+
 // Job id slots tracked per ASIC. Job ids are 7-bit (0..127) on all supported
 // BM13xx parts, so both the active_jobs and valid_jobs tables are sized to 128.
 #define MAX_ASIC_JOBS 128
@@ -56,6 +61,66 @@ typedef struct RejectedReasonStat
     char message[64];
     uint32_t count;
 } RejectedReasonStat;
+
+// Block header info as announced by one pool (dual pool mode).
+typedef struct PoolBlockInfo
+{
+    int height;
+    uint64_t network_nonce_diff;
+    char network_diff_string[DIFF_STRING_SIZE];
+    char scriptsig[128];
+    coinbase_output_t coinbase_outputs[MAX_COINBASE_TX_OUTPUTS];
+    int coinbase_output_count;
+    uint64_t coinbase_value_total_satoshis;
+    uint64_t coinbase_value_user_satoshis;
+    char block_signals[MAX_BLOCK_SIGNALS][MAX_BLOCK_SIGNAL_LEN];
+    int block_signals_count;
+} PoolBlockInfo;
+
+// Everything that belongs to one pool connection in dual pool mode: the socket,
+// the stratum session (extranonce, difficulty, version mask), the work queue and
+// the per pool statistics. All fields except `queue` are protected by
+// GlobalState.pool_lock (the transport and send_uid by stratum_mux, as in single
+// pool mode).
+typedef struct PoolConn
+{
+    uint16_t pool_index;               // index into SystemModule.pools[]
+    esp_transport_handle_t transport;  // NULL while not connected
+    pthread_mutex_t tx_lock;           // serializes writes and the close/destroy of the transport
+    int send_uid;
+
+    uint32_t epoch;                    // bumped when the session ends: work of an older epoch is stale
+    bool connected;                    // authorized on the pool
+    bool has_work;                     // at least one job received in this session
+    uint32_t failures;                 // consecutive failed connection attempts
+    uint32_t reconnects;
+    char connection_info[64];
+    char last_error[48];
+
+    // stratum session
+    char *extranonce_str;
+    int extranonce_2_len;
+    bool reset_extranonce2;
+    double pool_difficulty;
+    bool new_difficulty_msg;
+    uint32_t version_mask;             // mask granted by this pool, 0 = no version rolling
+    bool version_rolling_ok;
+    work_queue queue;                  // mining_notify items of this pool only
+
+    // statistics
+    uint64_t jobs_sent;
+    uint64_t shares_submitted;
+    uint64_t shares_accepted;
+    uint64_t shares_rejected;
+    RejectedReasonStat rejected_reason_stats[10];
+    int rejected_reason_stats_count;
+    float response_time;
+    float response_time_min;
+    float response_time_max;
+    uint64_t best_session_nonce_diff;
+
+    PoolBlockInfo block;
+} PoolConn;
 
 typedef struct {
     const esp_partition_t *part;
@@ -100,6 +165,8 @@ typedef struct SystemModule
     uint16_t secondary_pool_index;
     bool use_fallback_stratum;
     bool is_using_fallback;
+    bool dual_pool;          // dual pool mode is active (settings valid, applied at boot)
+    uint16_t pool_balance;   // share of jobs for pool A in percent (1..99)
     float response_time;
     uint16_t response_share_batch;
     float process_time;
@@ -174,6 +241,12 @@ typedef struct GlobalState
 
     char * extranonce_str;
     int extranonce_2_len;
+
+    // Dual pool mode only (SystemModule.dual_pool). Single pool mode keeps using
+    // the global fields above and below.
+    PoolConn pool[MAX_POOL_SLOTS];
+    pthread_mutex_t pool_lock;
+    TaskHandle_t create_jobs_task_handle;
 
     uint8_t * valid_jobs;
     pthread_mutex_t valid_jobs_lock;

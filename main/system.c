@@ -36,6 +36,9 @@
 #include "filesystem.h"
 #include "embedded_web_ui.h"
 #include "work_queue.h"
+#include "mining.h"
+#include "stratum_api.h"
+#include "dual_pool.h"
 #include "hashrate_monitor_task.h"
 
 #define NVS_COUNTER_UPDATE_INTERVAL_MS 60 * 60 * 1000  // Update NVS once per hour
@@ -258,6 +261,12 @@ void SYSTEM_init_system(GlobalState * GLOBAL_STATE)
 
     // set based on config
     module->is_using_fallback = module->use_fallback_stratum;
+
+    // dual pool mode (needs the pools and the pool indices above); it ignores the fallback pool
+    SYSTEM_dual_pool_init(GLOBAL_STATE);
+    if (module->dual_pool) {
+        module->is_using_fallback = false;
+    }
 
     // Initialize pool connection info
     strcpy(module->pool_connection_info, "Not Connected");
@@ -529,6 +538,253 @@ static esp_err_t ensure_overheat_mode_config() {
     ESP_LOGI(TAG, "Existing overheat_mode value: %d", overheat_mode);
 
     return ESP_OK;
+}
+
+// ---------------------------------------------------------------------------
+// Dual pool mode
+// ---------------------------------------------------------------------------
+
+// Consecutive failed connection attempts after which a pool counts as down. When
+// both pools are down mining pauses (pools_unavailable), like in single pool mode.
+#define DUAL_POOL_MAX_FAILURES 3
+
+static bool pool_cfg_configured(const PoolConfig *pool)
+{
+    return pool->url && pool->url[0] != '\0' && pool->port != 0 &&
+           pool->user && pool->user[0] != '\0';
+}
+
+void SYSTEM_dual_pool_init(GlobalState * GLOBAL_STATE)
+{
+    SystemModule * module = &GLOBAL_STATE->SYSTEM_MODULE;
+
+    pthread_mutex_init(&GLOBAL_STATE->pool_lock, NULL);
+    GLOBAL_STATE->create_jobs_task_handle = NULL;
+
+    module->pool_balance = nvs_config_get_u16(NVS_CONFIG_POOL_BALANCE);
+    module->dual_pool = false;
+    if (!nvs_config_get_bool(NVS_CONFIG_DUAL_POOL) || GLOBAL_STATE->SELF_TEST_MODULE.is_active) {
+        return;
+    }
+
+    // Dual pool mode only becomes active if the whole configuration is usable.
+    // Otherwise the device mines in single pool mode and the setting stays in NVS.
+    uint16_t idx[MAX_POOL_SLOTS] = {module->primary_pool_index, module->secondary_pool_index};
+    dual_pool_slot_cfg_t cfg[MAX_POOL_SLOTS];
+    for (int i = 0; i < MAX_POOL_SLOTS; i++) {
+        const PoolConfig *pool = &module->pools[idx[i]];
+        cfg[i].configured = pool_cfg_configured(pool);
+        cfg[i].is_sv2 = (pool->protocol == STRATUM_PROTOCOL_V2);
+    }
+    dual_pool_check_t check = dual_pool_check(idx[0], idx[1], module->pool_balance, cfg);
+    if (check != DUAL_POOL_OK) {
+        ESP_LOGW(TAG, "Dual pool mode not active: %s", dual_pool_check_message(check));
+        return;
+    }
+
+    for (int slot = 0; slot < MAX_POOL_SLOTS; slot++) {
+        PoolConn *pc = &GLOBAL_STATE->pool[slot];
+        memset(pc, 0, sizeof(*pc));
+        pc->pool_index = idx[slot];
+        pc->send_uid = 1;
+        pthread_mutex_init(&pc->tx_lock, NULL);
+        queue_init(&pc->queue);
+        pc->queue.free_fn = (void (*)(void *))STRATUM_V1_free_mining_notify;
+        strcpy(pc->connection_info, "Not Connected");
+    }
+    GLOBAL_STATE->stratum_protocol = STRATUM_PROTOCOL_V1;
+    module->dual_pool = true;
+    ESP_LOGI(TAG, "Dual pool mode: pool A = #%u, pool B = #%u, balance %u/%u",
+             idx[0], idx[1], module->pool_balance, 100 - module->pool_balance);
+}
+
+// Both pools down for good -> pause mining, any pool back -> resume. pool_lock held.
+static void dual_update_pools_unavailable(GlobalState * GLOBAL_STATE)
+{
+    bool any_alive = false;
+    for (int slot = 0; slot < MAX_POOL_SLOTS; slot++) {
+        const PoolConn *pc = &GLOBAL_STATE->pool[slot];
+        if (pc->connected || pc->failures < DUAL_POOL_MAX_FAILURES) {
+            any_alive = true;
+        }
+    }
+    GLOBAL_STATE->SYSTEM_MODULE.pools_unavailable = !any_alive;
+}
+
+static void set_last_error(PoolConn *pc, const char *reason)
+{
+    strlcpy(pc->last_error, reason ? reason : "", sizeof(pc->last_error));
+}
+
+// Drops the queued and the in flight jobs of ONE pool. Jobs of the other pool stay
+// valid: a clean_jobs of pool A must never discard work of pool B.
+void SYSTEM_pool_clean_jobs(GlobalState * GLOBAL_STATE, int slot)
+{
+    if (slot < 0 || slot >= MAX_POOL_SLOTS) return;
+
+    queue_clear(&GLOBAL_STATE->pool[slot].queue);
+
+    pthread_mutex_lock(&GLOBAL_STATE->valid_jobs_lock);
+    for (int i = 0; i < MAX_ASIC_JOBS; i++) {
+        const bm_job *job = GLOBAL_STATE->ASIC_TASK_MODULE.active_jobs[i];
+        if (GLOBAL_STATE->valid_jobs[i] && job && job->pool_id == slot) {
+            GLOBAL_STATE->valid_jobs[i] = 0;
+        }
+    }
+    pthread_mutex_unlock(&GLOBAL_STATE->valid_jobs_lock);
+}
+
+// A new connection attempt starts with a clean session: nothing of the previous
+// session (extranonce, difficulty, version mask) may leak into it.
+void SYSTEM_pool_session_reset(GlobalState * GLOBAL_STATE, int slot)
+{
+    PoolConn *pc = &GLOBAL_STATE->pool[slot];
+
+    SYSTEM_pool_clean_jobs(GLOBAL_STATE, slot);
+
+    pthread_mutex_lock(&GLOBAL_STATE->pool_lock);
+    free(pc->extranonce_str);
+    pc->extranonce_str = NULL;
+    pc->extranonce_2_len = 0;
+    pc->reset_extranonce2 = true;
+    pc->pool_difficulty = 0;
+    pc->new_difficulty_msg = false;
+    pc->version_mask = 0;
+    pc->version_rolling_ok = false;
+    pc->has_work = false;
+    pc->epoch++;
+    pthread_mutex_unlock(&GLOBAL_STATE->pool_lock);
+}
+
+void SYSTEM_pool_attempt_failed(GlobalState * GLOBAL_STATE, int slot, const char *reason)
+{
+    PoolConn *pc = &GLOBAL_STATE->pool[slot];
+
+    pthread_mutex_lock(&GLOBAL_STATE->pool_lock);
+    pc->connected = false;
+    pc->has_work = false;
+    pc->failures++;
+    set_last_error(pc, reason);
+    dual_update_pools_unavailable(GLOBAL_STATE);
+    pthread_mutex_unlock(&GLOBAL_STATE->pool_lock);
+}
+
+void SYSTEM_pool_connected(GlobalState * GLOBAL_STATE, int slot)
+{
+    PoolConn *pc = &GLOBAL_STATE->pool[slot];
+
+    pthread_mutex_lock(&GLOBAL_STATE->pool_lock);
+    pc->connected = true;
+    pc->failures = 0;
+    set_last_error(pc, "");
+    dual_update_pools_unavailable(GLOBAL_STATE);
+    pthread_mutex_unlock(&GLOBAL_STATE->pool_lock);
+}
+
+// The connection ended (error, pool requested reconnect). The pool's jobs are dropped,
+// the other pool keeps all work and therefore takes over 100% of the hashrate.
+void SYSTEM_pool_disconnected(GlobalState * GLOBAL_STATE, int slot, const char *reason)
+{
+    PoolConn *pc = &GLOBAL_STATE->pool[slot];
+
+    pthread_mutex_lock(&GLOBAL_STATE->pool_lock);
+    pc->connected = false;
+    pc->has_work = false;
+    pc->reconnects++;
+    pc->epoch++;
+    set_last_error(pc, reason);
+    strcpy(pc->connection_info, "Not Connected");
+    dual_update_pools_unavailable(GLOBAL_STATE);
+    pthread_mutex_unlock(&GLOBAL_STATE->pool_lock);
+
+    SYSTEM_pool_clean_jobs(GLOBAL_STATE, slot);
+}
+
+// Version mask the chip has to roll with: the ASIC has ONE mask register for all jobs,
+// so it must be allowed by every connected pool, otherwise one pool rejects the shares.
+// Returns false while no pool is connected (nothing to apply then).
+bool SYSTEM_pool_effective_version_mask(GlobalState * GLOBAL_STATE, uint32_t *mask)
+{
+    uint32_t effective = UINT32_MAX;
+    int connected = 0;
+
+    pthread_mutex_lock(&GLOBAL_STATE->pool_lock);
+    for (int slot = 0; slot < MAX_POOL_SLOTS; slot++) {
+        const PoolConn *pc = &GLOBAL_STATE->pool[slot];
+        if (pc->connected) {
+            effective &= pc->version_mask;
+            connected++;
+        }
+    }
+    pthread_mutex_unlock(&GLOBAL_STATE->pool_lock);
+
+    if (connected == 0) return false;
+    *mask = effective;
+    return true;
+}
+
+static void record_pool_rejected_reason(PoolConn *pc, const char *error_msg)
+{
+    const int capacity = sizeof(pc->rejected_reason_stats) / sizeof(pc->rejected_reason_stats[0]);
+    const size_t msg_size = sizeof(pc->rejected_reason_stats[0].message);
+
+    for (int i = 0; i < pc->rejected_reason_stats_count; i++) {
+        if (strncmp(pc->rejected_reason_stats[i].message, error_msg, msg_size - 1) == 0) {
+            pc->rejected_reason_stats[i].count++;
+            return;
+        }
+    }
+    if (pc->rejected_reason_stats_count < capacity) {
+        RejectedReasonStat *entry = &pc->rejected_reason_stats[pc->rejected_reason_stats_count++];
+        strlcpy(entry->message, error_msg, msg_size);
+        entry->count = 1;
+    }
+}
+
+// The pool answered one of our shares. Counts it for the pool and in the totals.
+void SYSTEM_pool_share_resolved(GlobalState * GLOBAL_STATE, int slot, bool accepted, float response_ms, const char *error_msg)
+{
+    PoolConn *pc = &GLOBAL_STATE->pool[slot];
+
+    pthread_mutex_lock(&GLOBAL_STATE->pool_lock);
+    pc->response_time = response_ms;
+    if (pc->response_time_min == 0 || response_ms < pc->response_time_min) pc->response_time_min = response_ms;
+    if (response_ms > pc->response_time_max) pc->response_time_max = response_ms;
+    GLOBAL_STATE->SYSTEM_MODULE.response_time = response_ms;
+
+    if (accepted) {
+        pc->shares_accepted++;
+        SYSTEM_notify_accepted_share(GLOBAL_STATE);
+    } else {
+        const char *reason = error_msg ? error_msg : "unknown";
+        pc->shares_rejected++;
+        record_pool_rejected_reason(pc, reason);
+        SYSTEM_notify_rejected_share(GLOBAL_STATE, (char *)reason);
+    }
+    pthread_mutex_unlock(&GLOBAL_STATE->pool_lock);
+}
+
+void SYSTEM_pool_note_share_submitted(GlobalState * GLOBAL_STATE, int slot)
+{
+    pthread_mutex_lock(&GLOBAL_STATE->pool_lock);
+    GLOBAL_STATE->pool[slot].shares_submitted++;
+    pthread_mutex_unlock(&GLOBAL_STATE->pool_lock);
+}
+
+void SYSTEM_pool_note_job_sent(GlobalState * GLOBAL_STATE, int slot)
+{
+    pthread_mutex_lock(&GLOBAL_STATE->pool_lock);
+    GLOBAL_STATE->pool[slot].jobs_sent++;
+    pthread_mutex_unlock(&GLOBAL_STATE->pool_lock);
+}
+
+void SYSTEM_pool_note_found_nonce(GlobalState * GLOBAL_STATE, int slot, double diff)
+{
+    pthread_mutex_lock(&GLOBAL_STATE->pool_lock);
+    if ((uint64_t) diff > GLOBAL_STATE->pool[slot].best_session_nonce_diff) {
+        GLOBAL_STATE->pool[slot].best_session_nonce_diff = (uint64_t) diff;
+    }
+    pthread_mutex_unlock(&GLOBAL_STATE->pool_lock);
 }
 
 void SYSTEM_noinit_update(SystemModule * SYSTEM_MODULE)

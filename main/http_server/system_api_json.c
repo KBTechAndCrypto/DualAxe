@@ -130,6 +130,7 @@ static void system_api_add_config(cJSON *root, GlobalState *g) {
     cJSON_AddNumberToObject(root, "maxPower", g->DEVICE_CONFIG.family.max_power);
     cJSON_AddNumberToObject(root, "nominalVoltage", g->DEVICE_CONFIG.family.nominal_voltage);
     cJSON_AddNumberToObject(root, "smallCoreCount", g->DEVICE_CONFIG.family.asic.small_core_count);
+    cJSON_AddNumberToObject(root, "asicDifficulty", g->DEVICE_CONFIG.family.asic.difficulty);
     cJSON_AddStringToObject(root, "ASICModel", g->DEVICE_CONFIG.family.asic.name ? g->DEVICE_CONFIG.family.asic.name : "Unknown");
     cJSON_AddNumberToObject(root, "isPSRAMAvailable", g->psram_is_available ? 1 : 0);
     cJSON_AddStringToObject(root, "resetReason", get_reset_reason_str(esp_reset_reason()));
@@ -166,6 +167,9 @@ static void system_api_add_config(cJSON *root, GlobalState *g) {
     cJSON_AddNumberToObject(root, "primaryPoolIndex", prim_idx);
     cJSON_AddNumberToObject(root, "secondaryPoolIndex", sec_idx);
     cJSON_AddNumberToObject(root, "useFallbackStratum", g->SYSTEM_MODULE.use_fallback_stratum ? 1 : 0);
+    cJSON_AddNumberToObject(root, "dualPool", nvs_config_get_bool(NVS_CONFIG_DUAL_POOL) ? 1 : 0);
+    cJSON_AddNumberToObject(root, "poolBalance", nvs_config_get_u16(NVS_CONFIG_POOL_BALANCE));
+    cJSON_AddNumberToObject(root, "isDualPoolActive", g->SYSTEM_MODULE.dual_pool ? 1 : 0);
 
     cJSON *pools_arr = cJSON_CreateArray();
     cJSON_AddItemToObject(root, "pools", pools_arr);
@@ -309,6 +313,107 @@ static void system_api_add_block_info(cJSON *root, GlobalState *g) {
     }
 }
 
+// Share of the jobs a pool currently gets (percent). Only pools that are connected and
+// have work take part; if the other one is down this one gets everything.
+static int pool_effective_balance(const GlobalState *g, int slot)
+{
+    bool ready[MAX_POOL_SLOTS];
+    for (int i = 0; i < MAX_POOL_SLOTS; i++) {
+        ready[i] = g->pool[i].connected && g->pool[i].has_work;
+    }
+    if (!ready[slot]) return 0;
+    if (!ready[1 - slot]) return 100;
+    int balance = g->SYSTEM_MODULE.pool_balance;
+    return slot == 0 ? balance : 100 - balance;
+}
+
+static void system_api_add_pool_block(cJSON *pool_obj, const PoolBlockInfo *block) {
+    cJSON *block_obj = cJSON_AddObjectToObject(pool_obj, "block");
+    if (!block_obj) return;
+
+    cJSON_AddNumberToObject(block_obj, "height", block->height);
+    cJSON_AddNumberToObject(block_obj, "networkDifficulty", block->network_nonce_diff);
+    cJSON_AddStringToObject(block_obj, "scriptsig", block->scriptsig);
+    cJSON_AddNumberToObject(block_obj, "coinbaseValueTotalSatoshis", block->coinbase_value_total_satoshis);
+    cJSON_AddNumberToObject(block_obj, "coinbaseValueUserSatoshis", block->coinbase_value_user_satoshis);
+
+    cJSON *outputs = cJSON_AddArrayToObject(block_obj, "coinbaseOutputs");
+    for (int i = 0; outputs && i < block->coinbase_output_count; i++) {
+        cJSON *obj = cJSON_CreateObject();
+        if (obj) {
+            cJSON_AddNumberToObject(obj, "value", block->coinbase_outputs[i].value_satoshis);
+            cJSON_AddStringToObject(obj, "address", block->coinbase_outputs[i].address);
+            cJSON_AddItemToArray(outputs, obj);
+        }
+    }
+
+    cJSON *signals = cJSON_AddArrayToObject(block_obj, "signals");
+    for (int i = 0; signals && i < block->block_signals_count; i++) {
+        cJSON_AddItemToArray(signals, cJSON_CreateString(block->block_signals[i]));
+    }
+}
+
+// Per-pool statistics, only in dual pool mode. Built while holding pool_lock so a pool
+// never reports half updated numbers.
+static void system_api_add_pool_stats(cJSON *root, GlobalState *g) {
+    if (!root || !g || !g->SYSTEM_MODULE.dual_pool) return;
+
+    cJSON *stats = cJSON_AddArrayToObject(root, "poolStats");
+    if (!stats) return;
+
+    pthread_mutex_lock(&g->pool_lock);
+    for (int slot = 0; slot < MAX_POOL_SLOTS; slot++) {
+        const PoolConn *p = &g->pool[slot];
+        cJSON *obj = cJSON_CreateObject();
+        if (!obj) continue;
+        cJSON_AddItemToArray(stats, obj);
+
+        cJSON_AddNumberToObject(obj, "slot", slot);
+        cJSON_AddNumberToObject(obj, "poolIndex", p->pool_index);
+        cJSON_AddNumberToObject(obj, "connected", p->connected ? 1 : 0);
+        cJSON_AddNumberToObject(obj, "hasWork", p->has_work ? 1 : 0);
+        if (p->pool_index < MAX_POOLS) {
+            const PoolConfig *cfg = &g->SYSTEM_MODULE.pools[p->pool_index];
+            cJSON_AddStringToObject(obj, "url", cfg->url ? cfg->url : "");
+            cJSON_AddNumberToObject(obj, "port", cfg->port);
+            cJSON_AddStringToObject(obj, "user", cfg->user ? cfg->user : "");
+        }
+        cJSON_AddStringToObject(obj, "connectionInfo", p->connection_info);
+        cJSON_AddStringToObject(obj, "lastError", p->last_error);
+        cJSON_AddNumberToObject(obj, "reconnects", p->reconnects);
+        cJSON_AddNumberToObject(obj, "effectiveBalance", pool_effective_balance(g, slot));
+        cJSON_AddNumberToObject(obj, "jobsSent", p->jobs_sent);
+        cJSON_AddNumberToObject(obj, "sharesAccepted", p->shares_accepted);
+        cJSON_AddNumberToObject(obj, "sharesRejected", p->shares_rejected);
+        uint64_t resolved = p->shares_accepted + p->shares_rejected;
+        cJSON_AddNumberToObject(obj, "sharesPending", p->shares_submitted > resolved ? p->shares_submitted - resolved : 0);
+
+        cJSON *reasons = cJSON_AddArrayToObject(obj, "sharesRejectedReasons");
+        for (int i = 0; reasons && i < p->rejected_reason_stats_count; i++) {
+            cJSON *reason = cJSON_CreateObject();
+            if (reason) {
+                cJSON_AddStringToObject(reason, "message", p->rejected_reason_stats[i].message);
+                cJSON_AddNumberToObject(reason, "count", p->rejected_reason_stats[i].count);
+                cJSON_AddItemToArray(reasons, reason);
+            }
+        }
+
+        cJSON_AddFloatToObject(obj, "responseTime", p->response_time);
+        cJSON_AddFloatToObject(obj, "responseTimeMin", p->response_time_min);
+        cJSON_AddFloatToObject(obj, "responseTimeMax", p->response_time_max);
+        cJSON_AddNumberToObject(obj, "poolDifficulty", p->pool_difficulty);
+        cJSON_AddNumberToObject(obj, "bestSessionDiff", p->best_session_nonce_diff);
+
+        char mask_hex[9];
+        snprintf(mask_hex, sizeof(mask_hex), "%08lx", (unsigned long)p->version_mask);
+        cJSON_AddStringToObject(obj, "versionMask", mask_hex);
+        cJSON_AddNumberToObject(obj, "versionRollingOk", p->version_rolling_ok ? 1 : 0);
+
+        system_api_add_pool_block(obj, &p->block);
+    }
+    pthread_mutex_unlock(&g->pool_lock);
+}
+
 static void system_api_add_partitions(cJSON *root, GlobalState * GLOBAL_STATE) {
     if (!root || !GLOBAL_STATE) return;
 
@@ -356,6 +461,7 @@ cJSON* system_api_get_full_json(GlobalState * GLOBAL_STATE) {
     // Arrays that involve global state loops (not simple addition)
     system_api_add_rejected_reasons(root, GLOBAL_STATE);
     system_api_add_block_info(root, GLOBAL_STATE);
+    system_api_add_pool_stats(root, GLOBAL_STATE);
 
     return root;
 }

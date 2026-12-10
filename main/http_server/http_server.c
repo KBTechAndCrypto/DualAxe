@@ -45,6 +45,7 @@
 #include "log_buffer.h"
 #include "cjson_utils.h"
 #include "utils.h"
+#include "dual_pool.h"
 
 static const char * TAG = "http_server";
 static const char * CORS_TAG = "CORS";
@@ -827,6 +828,73 @@ static void update_pool_nvs(const cJSON *pool_item, int i) {
     SYSTEM_load_pool_from_nvs(GLOBAL_STATE, i);
 }
 
+// Pool configuration as it will be after this request: an entry of the pools array replaces the
+// stored pool (update_pool_nvs rewrites it completely, an omitted protocol means SV1).
+static dual_pool_slot_cfg_t effective_dual_pool_slot_cfg(const cJSON *pools_item, uint16_t pool_idx)
+{
+    const PoolConfig *stored = &GLOBAL_STATE->SYSTEM_MODULE.pools[pool_idx];
+    dual_pool_slot_cfg_t cfg = {
+        .configured = stored->url && stored->url[0] != '\0' && stored->port != 0 &&
+                      stored->user && stored->user[0] != '\0',
+        .is_sv2 = (stored->protocol == STRATUM_PROTOCOL_V2),
+    };
+
+    if (!cJSON_IsArray(pools_item)) {
+        return cfg;
+    }
+
+    const cJSON *pool_item = NULL;
+    cJSON_ArrayForEach(pool_item, pools_item) {
+        const cJSON *id_item = cJSON_GetObjectItem(pool_item, "id");
+        if (cJSON_IsNumber(id_item) && id_item->valueint == pool_idx) {
+            // validate_pool_json() already required URL, port and user for every array entry
+            const cJSON *proto = cJSON_GetObjectItem(pool_item, "stratumProtocol");
+            cfg.configured = true;
+            cfg.is_sv2 = cJSON_IsString(proto) && stratum_protocol_from_string(proto->valuestring) == STRATUM_PROTOCOL_V2;
+        }
+    }
+    return cfg;
+}
+
+// Rejects a request that would leave dual pool mode enabled with an unusable configuration.
+// Values missing from the request are taken from NVS. Dual pool mode that is off is not checked,
+// so an unfinished pool B can be saved first.
+static bool validate_dual_pool_request(const cJSON * const root)
+{
+    const cJSON *dual_item = cJSON_GetObjectItem(root, "dualPool");
+    bool dual = dual_item ? (cJSON_IsTrue(dual_item) || (cJSON_IsNumber(dual_item) && dual_item->valueint != 0))
+                          : nvs_config_get_bool(NVS_CONFIG_DUAL_POOL);
+    if (!dual) {
+        return true;
+    }
+
+    const cJSON *prim_item = cJSON_GetObjectItem(root, "primaryPoolIndex");
+    const cJSON *sec_item = cJSON_GetObjectItem(root, "secondaryPoolIndex");
+    const cJSON *balance_item = cJSON_GetObjectItem(root, "poolBalance");
+    uint16_t prim = prim_item ? (uint16_t)prim_item->valueint : nvs_config_get_u16(NVS_CONFIG_PRIMARY_POOL_INDEX);
+    uint16_t sec = sec_item ? (uint16_t)sec_item->valueint : nvs_config_get_u16(NVS_CONFIG_SECONDARY_POOL_INDEX);
+    uint16_t balance = balance_item ? (uint16_t)balance_item->valueint : nvs_config_get_u16(NVS_CONFIG_POOL_BALANCE);
+
+    // Indices were range checked by the generic settings validation, but this runs on its own too
+    if (prim >= MAX_POOLS || sec >= MAX_POOLS) {
+        ESP_LOGW(TAG, "Dual pool: pool index out of range");
+        return false;
+    }
+
+    const cJSON *pools_item = cJSON_GetObjectItem(root, "pools");
+    dual_pool_slot_cfg_t cfg[2] = {
+        effective_dual_pool_slot_cfg(pools_item, prim),
+        effective_dual_pool_slot_cfg(pools_item, sec),
+    };
+
+    dual_pool_check_t check = dual_pool_check(prim, sec, balance, cfg);
+    if (check != DUAL_POOL_OK) {
+        ESP_LOGW(TAG, "Dual pool rejected: %s", dual_pool_check_message(check));
+        return false;
+    }
+    return true;
+}
+
 bool check_settings_and_update(const cJSON * const root, char **redirect_url)
 {
     bool result = true;
@@ -949,6 +1017,10 @@ bool check_settings_and_update(const cJSON * const root, char **redirect_url)
                 }
             }
         }
+    }
+
+    if (result && !validate_dual_pool_request(root)) {
+        result = false;
     }
 
     if (result) {

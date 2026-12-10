@@ -78,7 +78,10 @@ void ASIC_result_task(void *pvParameters)
         uint32_t version_bits = asic_result->rolled_version ^ active_job->version;
         if (nonce_diff >= active_job->pool_diff)
         {
-            if (GLOBAL_STATE->stratum_protocol == STRATUM_PROTOCOL_V2) {
+            if (GLOBAL_STATE->SYSTEM_MODULE.dual_pool) {
+                // Dual pool mode: the share goes to the pool the job was built for
+                stratum_v1_dual_submit_share(GLOBAL_STATE, active_job, asic_result->nonce, version_bits, asic_result->timestamp_us);
+            } else if (GLOBAL_STATE->stratum_protocol == STRATUM_PROTOCOL_V2) {
                 // SV2: submit with binary protocol
                 int ret;
                 uint32_t sv2_job_id = (uint32_t)strtoul(active_job->jobid, NULL, 10);
@@ -147,6 +150,9 @@ void ASIC_result_task(void *pvParameters)
         ESP_LOGI(TAG, "ID: %s, ASIC nr: %d, Core: %d/%d, ver: %08" PRIX32 " Nonce %08" PRIX32 " diff %.1f of %g.", active_job->jobid, asic_result->asic_nr, asic_result->core_id, asic_result->small_core_id, asic_result->rolled_version, asic_result->nonce, nonce_diff, active_job->pool_diff);
 
         SYSTEM_notify_found_nonce(GLOBAL_STATE, nonce_diff, active_job->target);
+        if (GLOBAL_STATE->SYSTEM_MODULE.dual_pool) {
+            SYSTEM_pool_note_found_nonce(GLOBAL_STATE, active_job->pool_id, nonce_diff);
+        }
 
         scoreboard_add(&GLOBAL_STATE->SYSTEM_MODULE.scoreboard, nonce_diff, active_job->jobid, active_job->extranonce2, active_job->ntime, asic_result->nonce, version_bits);
 

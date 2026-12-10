@@ -14,6 +14,10 @@
 #define MAX_EXTRANONCE_2_LEN 32
 #define MAX_POOL_MESSAGE_LEN 256
 
+// Independent stratum V1 connections that can keep their own receive buffer and
+// share timing table: slot 0 for single pool mode, slots 0 and 1 for dual pool mode.
+#define STRATUM_V1_MAX_SLOTS 2
+
 typedef enum
 {
     METHOD_UNKNOWN,
@@ -82,8 +86,10 @@ typedef struct RequestTiming
 esp_transport_handle_t STRATUM_V1_transport_init(tls_mode tls, char * cert);
 
 void STRATUM_V1_initialize_buffer(void);
+void STRATUM_V1_initialize_buffer_slot(int slot);
 
 char *STRATUM_V1_receive_jsonrpc_line(esp_transport_handle_t transport);
+char *STRATUM_V1_receive_jsonrpc_line_slot(int slot, esp_transport_handle_t transport);
 
 int STRATUM_V1_subscribe(esp_transport_handle_t transport, int send_uid, const char * model);
 
@@ -109,6 +115,11 @@ int STRATUM_V1_submit_share(esp_transport_handle_t transport, int send_uid, cons
                             const char *extranonce_2, const uint32_t ntime, const uint32_t nonce,
                             const uint32_t version_bits, uint64_t *out_sent_time_us);
 
+int STRATUM_V1_submit_share_slot(int slot, esp_transport_handle_t transport, int send_uid, const char *username, const char *job_id,
+                                 const char *extranonce_2, const uint32_t ntime, const uint32_t nonce,
+                                 const uint32_t version_bits, uint64_t *out_sent_time_us);
+
 float STRATUM_V1_get_response_time_ms(int request_id, int64_t receive_time_us);
+float STRATUM_V1_get_response_time_ms_slot(int slot, int request_id, int64_t receive_time_us);
 
 #endif // STRATUM_API_H

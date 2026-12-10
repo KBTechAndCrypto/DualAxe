@@ -26,29 +26,45 @@
 #define MAX_EXTRANONCE_2_LEN 32
 static const char * TAG = "stratum_api";
 
-static char * json_rpc_buffer = NULL;
-static size_t json_rpc_buffer_size = 0;
+// Receive buffer and share timing table of one stratum V1 connection. Slot 0 is
+// the connection of single pool mode; dual pool mode uses slot 0 and 1, one per
+// pool, so the two connections never share a half received JSON line.
+typedef struct {
+    char *buffer;
+    size_t buffer_size;
+    RequestTiming *timings;
+} v1_io_t;
 
-static RequestTiming *request_timings = NULL;
+static v1_io_t s_io[STRATUM_V1_MAX_SLOTS];
 
-static RequestTiming* get_request_timing(int request_id) {
-    if (request_id < 0) return NULL;
+static bool slot_valid(int slot)
+{
+    return slot >= 0 && slot < STRATUM_V1_MAX_SLOTS;
+}
+
+static RequestTiming* get_request_timing(int slot, int request_id) {
+    if (request_id < 0 || !slot_valid(slot) || s_io[slot].timings == NULL) return NULL;
     int index = request_id % MAX_REQUEST_IDS;
-    return &request_timings[index];
+    return &s_io[slot].timings[index];
+}
+
+float STRATUM_V1_get_response_time_ms_slot(int slot, int request_id, int64_t receive_time_us)
+{
+    if (request_id < 0) return -1.0;
+
+    RequestTiming *timing = get_request_timing(slot, request_id);
+    if (!timing || !timing->tracking) {
+        return -1.0;
+    }
+
+    float response_time = (receive_time_us - timing->timestamp_us) / 1000.0f;
+    timing->tracking = false;
+    return response_time;
 }
 
 float STRATUM_V1_get_response_time_ms(int request_id, int64_t receive_time_us)
 {
-    if (request_id < 0) return -1.0;
-    
-    RequestTiming *timing = get_request_timing(request_id);
-    if (!timing || !timing->tracking) {
-        return -1.0;
-    }
-    
-    float response_time = (receive_time_us - timing->timestamp_us) / 1000.0f;
-    timing->tracking = false;
-    return response_time;
+    return STRATUM_V1_get_response_time_ms_slot(0, request_id, receive_time_us);
 }
 
 esp_transport_handle_t STRATUM_V1_transport_init(tls_mode tls, char * cert)
@@ -91,56 +107,68 @@ esp_transport_handle_t STRATUM_V1_transport_init(tls_mode tls, char * cert)
     return transport;
 }
 
-void STRATUM_V1_initialize_buffer(void)
+void STRATUM_V1_initialize_buffer_slot(int slot)
 {
-    // Free any existing buffer (may be non-NULL if a previous V1 task was running)
-    free(json_rpc_buffer);
+    if (!slot_valid(slot)) {
+        return;
+    }
+    v1_io_t *io = &s_io[slot];
 
-    json_rpc_buffer = malloc(BUFFER_SIZE);
-    json_rpc_buffer_size = BUFFER_SIZE;
-    if (json_rpc_buffer == NULL) {
+    // Free any existing buffer (may be non-NULL if a previous V1 task was running)
+    free(io->buffer);
+
+    io->buffer = malloc(BUFFER_SIZE);
+    io->buffer_size = BUFFER_SIZE;
+    if (io->buffer == NULL) {
         printf("Error: Failed to allocate memory for buffer\n");
         exit(1);
     }
-    memset(json_rpc_buffer, 0, BUFFER_SIZE);
+    memset(io->buffer, 0, BUFFER_SIZE);
 
-    if (request_timings == NULL) {
-        request_timings = heap_caps_malloc(sizeof(RequestTiming) * MAX_REQUEST_IDS, MALLOC_CAP_SPIRAM);
-        if (request_timings == NULL) {
+    if (io->timings == NULL) {
+        io->timings = heap_caps_malloc(sizeof(RequestTiming) * MAX_REQUEST_IDS, MALLOC_CAP_SPIRAM);
+        if (io->timings == NULL) {
             printf("Error: Failed to allocate memory for request_timings\n");
             exit(1);
         }
     }
 
     for (int i = 0; i < MAX_REQUEST_IDS; i++) {
-        request_timings[i].timestamp_us = 0;
-        request_timings[i].tracking = false;
+        io->timings[i].timestamp_us = 0;
+        io->timings[i].tracking = false;
     }
+}
+
+void STRATUM_V1_initialize_buffer(void)
+{
+    STRATUM_V1_initialize_buffer_slot(0);
 }
 
 void cleanup_stratum_buffer()
 {
-    free(json_rpc_buffer);
-    json_rpc_buffer = NULL;
-    if (request_timings) {
-        free(request_timings);
-        request_timings = NULL;
+    for (int slot = 0; slot < STRATUM_V1_MAX_SLOTS; slot++) {
+        free(s_io[slot].buffer);
+        s_io[slot].buffer = NULL;
+        if (s_io[slot].timings) {
+            free(s_io[slot].timings);
+            s_io[slot].timings = NULL;
+        }
     }
 }
 
-static void realloc_json_buffer(size_t len)
+static void realloc_json_buffer(v1_io_t *io, size_t len)
 {
     size_t old, new;
 
-    old = strlen(json_rpc_buffer);
+    old = strlen(io->buffer);
     new = old + len + 1;
 
-    if (new < json_rpc_buffer_size) {
+    if (new < io->buffer_size) {
         return;
     }
 
     new = new + (BUFFER_SIZE - (new % BUFFER_SIZE));
-    void * new_sockbuf = realloc(json_rpc_buffer, new);
+    void * new_sockbuf = realloc(io->buffer, new);
 
     if (new_sockbuf == NULL) {
         fprintf(stderr, "Error: realloc failed in recalloc_sock()\n");
@@ -149,21 +177,25 @@ static void realloc_json_buffer(size_t len)
         esp_restart();
     }
 
-    json_rpc_buffer = new_sockbuf;
-    memset(json_rpc_buffer + old, 0, new - old);
-    json_rpc_buffer_size = new;
+    io->buffer = new_sockbuf;
+    memset(io->buffer + old, 0, new - old);
+    io->buffer_size = new;
 }
 
-char * STRATUM_V1_receive_jsonrpc_line(esp_transport_handle_t transport)
+char * STRATUM_V1_receive_jsonrpc_line_slot(int slot, esp_transport_handle_t transport)
 {
-    if (json_rpc_buffer == NULL) {
-        STRATUM_V1_initialize_buffer();
+    if (!slot_valid(slot)) {
+        return NULL;
+    }
+    v1_io_t *io = &s_io[slot];
+    if (io->buffer == NULL) {
+        STRATUM_V1_initialize_buffer_slot(slot);
     }
     char *line = NULL;
     char recv_buffer[BUFFER_SIZE];
     int nbytes;
 
-    while (!strstr(json_rpc_buffer, "\n")) {
+    while (!strstr(io->buffer, "\n")) {
         memset(recv_buffer, 0, BUFFER_SIZE);
         nbytes = esp_transport_read(transport, recv_buffer, BUFFER_SIZE - 1, TRANSPORT_TIMEOUT_MS);
         if (nbytes < 0) {
@@ -183,33 +215,38 @@ char * STRATUM_V1_receive_jsonrpc_line(esp_transport_handle_t transport)
                     break;
             }
             ESP_LOGE(TAG, "Error: transport read failed: %s (code: %d)", err_str, nbytes);
-            if (json_rpc_buffer) {
-                free(json_rpc_buffer);
-                json_rpc_buffer = NULL;
+            if (io->buffer) {
+                free(io->buffer);
+                io->buffer = NULL;
             }
             return NULL;
         }
         if (nbytes > 0) {
-            realloc_json_buffer(nbytes);
-            strncat(json_rpc_buffer, recv_buffer, nbytes);
+            realloc_json_buffer(io, nbytes);
+            strncat(io->buffer, recv_buffer, nbytes);
         }
     }
 
     // Extract the line
-    size_t buflen = strlen(json_rpc_buffer);
-    char *newline_pos = strchr(json_rpc_buffer, '\n');
+    size_t buflen = strlen(io->buffer);
+    char *newline_pos = strchr(io->buffer, '\n');
     if (newline_pos) {
-        size_t line_len = newline_pos - json_rpc_buffer;
-        line = strndup(json_rpc_buffer, line_len);  // Copy only up to \n
+        size_t line_len = newline_pos - io->buffer;
+        line = strndup(io->buffer, line_len);  // Copy only up to \n
         size_t remaining_len = buflen - line_len - 1;
         if (remaining_len > 0) {
-            memmove(json_rpc_buffer, newline_pos + 1, remaining_len);
-            json_rpc_buffer[remaining_len] = '\0';
+            memmove(io->buffer, newline_pos + 1, remaining_len);
+            io->buffer[remaining_len] = '\0';
         } else {
-            json_rpc_buffer[0] = '\0';
+            io->buffer[0] = '\0';
         }
     }
     return line;
+}
+
+char * STRATUM_V1_receive_jsonrpc_line(esp_transport_handle_t transport)
+{
+    return STRATUM_V1_receive_jsonrpc_line_slot(0, transport);
 }
 
 void STRATUM_V1_reset_message(StratumApiV1Message *message)
@@ -625,10 +662,10 @@ void STRATUM_V1_free_mining_notify(mining_notify * mining_notify)
     free(mining_notify);
 }
 
-static void stamp_tx(int request_id, uint64_t timestamp_us)
+static void stamp_tx(int slot, int request_id, uint64_t timestamp_us)
 {
     if (request_id >= 1) {
-        RequestTiming *timing = get_request_timing(request_id);
+        RequestTiming *timing = get_request_timing(slot, request_id);
         if (timing) {
             timing->timestamp_us = timestamp_us;
             timing->tracking = true;
@@ -726,9 +763,9 @@ int STRATUM_V1_send_version(esp_transport_handle_t transport, int message_id)
 /// @param nonce The hex-encoded nonce value to use in the block header.
 /// @param version_bits The hex-encoded version bits set by miner (BIP310).
 /// @param out_sent_time_us Pointer to store the time when the share was sent.
-int STRATUM_V1_submit_share(esp_transport_handle_t transport, int send_uid, const char * username, const char * job_id,
-                            const char * extranonce_2, const uint32_t ntime,
-                            const uint32_t nonce, const uint32_t version_bits, uint64_t *out_sent_time_us)
+int STRATUM_V1_submit_share_slot(int slot, esp_transport_handle_t transport, int send_uid, const char * username, const char * job_id,
+                                 const char * extranonce_2, const uint32_t ntime,
+                                 const uint32_t nonce, const uint32_t version_bits, uint64_t *out_sent_time_us)
 {
     char submit_msg[BUFFER_SIZE];
     snprintf(submit_msg, sizeof(submit_msg),
@@ -744,9 +781,16 @@ int STRATUM_V1_submit_share(esp_transport_handle_t transport, int send_uid, cons
 
     debug_stratum_tx(submit_msg);
     
-    stamp_tx(send_uid, now);
+    stamp_tx(slot, send_uid, now);
 
     return ret;
+}
+
+int STRATUM_V1_submit_share(esp_transport_handle_t transport, int send_uid, const char * username, const char * job_id,
+                            const char * extranonce_2, const uint32_t ntime,
+                            const uint32_t nonce, const uint32_t version_bits, uint64_t *out_sent_time_us)
+{
+    return STRATUM_V1_submit_share_slot(0, transport, send_uid, username, job_id, extranonce_2, ntime, nonce, version_bits, out_sent_time_us);
 }
 
 int STRATUM_V1_configure_version_rolling(esp_transport_handle_t transport, int send_uid, uint32_t * version_mask)
