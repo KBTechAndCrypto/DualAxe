@@ -1,17 +1,66 @@
-[![](https://dcbadge.vercel.app/api/server/3E8ca2dkcC)](https://discord.gg/osmu)
+# DualAxe (ESP-Miner fork with dual-pool mining)
+DualAxe is an unofficial fork of [ESP-Miner](https://github.com/bitaxeorg/ESP-Miner) **v2.15.4**, the open source ESP32 firmware for the [Bitaxe](https://github.com/bitaxeorg/bitaxe). It adds **dual-pool mining** (the miner works for two Stratum pools at the same time and splits the work in a ratio you choose) and a **redesigned dashboard**. Everything else is ESP-Miner as published by bitaxeorg.
 
-![GitHub Downloads (all assets, all releases)](https://img.shields.io/github/downloads/bitaxeorg/esp-miner/total)
-![GitHub commit activity](https://img.shields.io/github/commit-activity/t/bitaxeorg/esp-miner)
-![GitHub contributors](https://img.shields.io/github/contributors/bitaxeorg/esp-miner)
-![Alt](https://repobeats.axiom.co/api/embed/70889479b1e002c18a184b05bc5cbf2ed3718579.svg "Repobeats analytics image")
+> **Notice of modification (GPL-3.0, section 5):** This program was modified by KBTechAndCrypto in December 2026, based on bitaxeorg/ESP-Miner v2.15.4. All changed and added files are listed in [CHANGES_DualAxe.md](CHANGES_DualAxe.md). The software remains licensed under the GNU General Public License v3.0, see [LICENSE](LICENSE). This fork is not affiliated with or endorsed by bitaxeorg / OSMU. Please report DualAxe problems [here](https://github.com/KBTechAndCrypto/DualAxe/issues), not to the ESP-Miner project.
 
-# ESP-Miner
-esp-miner is open source ESP32 firmware for the [Bitaxe](https://github.com/bitaxeorg/bitaxe)
+Deutsche Kurzbeschreibung: [README.de.md](README.de.md)
+
+## Dual-pool mining
+
+### Features
+- **Mining mode** on the *Pool* page: *Single Pool* (unchanged AxeOS behaviour) or *Dual Pool*.
+- **Pool A / Pool B** are picked from your configured pools.
+- **Balance slider** sets the share of work for Pool A; Pool B gets the rest (e.g. 90 % / 10 %).
+- Each pool has its own connection. Every job remembers which pool it came from, so each share is submitted to the pool that issued the work.
+- If one pool is down or has no work, the other pool keeps the miner busy. The dashboard shows the *effective* share next to the configured one.
+- The dashboard shows one row per pool: a *Pool* card (URL, user, response time, difficulty, accepted/rejected shares, best session difficulty, jobs sent, reconnects, version-rolling warning) and a *Block Header* card (height, network difficulty, scriptsig, coinbase value and outputs). See [Dashboard](#redesigned-dashboard).
+
+### Limitations
+- **Stratum V1 only** in dual mode. Both pools must use SV1.
+- **No fallback pool** in dual mode. The fallback setting is only used in single mode.
+- Each pool only receives its share of your hashrate. Expect fewer shares per pool than with single-pool mining.
+- **Tested on a Bitaxe Gamma 602 (BM1370) only.** Other boards share the same code but have not been tested. Use at your own risk.
+
+### Usage
+1. Configure at least two pools under *Pool* → *Pool Configurations*.
+2. Set *Mining Mode* to *Dual Pool*.
+3. Pick *Pool A* and *Pool B* and set the balance.
+4. Save and restart.
+
+### Installation
+- **Update an existing Bitaxe:** download `esp-miner.bin` from the [DualAxe releases](https://github.com/KBTechAndCrypto/DualAxe/releases) and upload it under *Update* in AxeOS. The web interface is built into `esp-miner.bin`. Your settings stay as they are.
+- **Back to official AxeOS:** upload the official `esp-miner.bin` from the [ESP-Miner releases](https://github.com/bitaxeorg/ESP-Miner/releases) the same way.
+- **Build from source:** identical to ESP-Miner (ESP-IDF 6.0.2, `idf.py build`), using the `dualaxe` branch.
+
+## Redesigned dashboard
+The dashboard was rebuilt with a **fixed layout** in the AxeOS look (colours, fonts and cards stay the same). Compared with the original AxeOS dashboard:
+
+- **Fixed arrangement** instead of freely movable tiles: everything fits on one 1920×1080 screen without scrolling, also in dual-pool mode.
+- **Top row:** Hashrate (with 1m / 10m / 1h averages, error rate, expected hashrate), Efficiency (current, average, expected), Shares (accepted, pending, rejected in one line with the reasons in a tooltip), Best Difficulty (all-time and session), System (uptime, total uptime, total hashes).
+- **Chart** across the middle: hashrate on the left axis, temperatures on the right axis.
+- **Hardware column** on the right with thin bars:
+  - *Power* scaled to the device's power limit, with a warning zone near the limit
+  - *Input voltage* with a marker at the nominal voltage and a red zone below the low-voltage limit
+  - *ASIC frequency* and *measured ASIC voltage*
+  - *Temperatures* turn orange from 70 °C and red from 73 °C; a marker shows the fan target temperature in automatic fan mode
+  - *Fan* speed and RPM
+  - *Hashrate registers* (heat map per ASIC and domain) collapsed by default
+- **Bottom:** *Pool* and *Block Header* cards; in dual-pool mode one row per pool, marked **A** and **B**.
+- **Tablet and phone:** the cards rearrange into two columns or one column.
+
+### Screenshots
+| Dashboard, dual pool | Dashboard, single pool |
+|---|---|
+| ![Dashboard dual pool](doc/dualaxe/Dashboard_Dual.png) | ![Dashboard single pool](doc/dualaxe/Dashboard_Single.png) |
+
+| Pool page, dual pool | Pool page, single pool |
+|---|---|
+| ![Pool page dual](doc/dualaxe/Pool_Dual.png) | ![Pool page single](doc/dualaxe/Pool_Single.png) |
 
 ## Community
 The ESP-Miner firmware is maintained by OSMU which hosts it's own discussion forum at [Forum](https://osmu.xyz).
 
-If you are looking for premade images to load on your Bitaxe, check out the [latest release](https://github.com/bitaxeorg/ESP-Miner/releases/latest) page. Maybe you want [instructions](https://github.com/bitaxeorg/ESP-Miner/blob/master/flashing.md) for loading factory images.
+If you are looking for premade images of the official firmware (without dual pool) to load on your Bitaxe, check out the ESP-Miner [latest release](https://github.com/bitaxeorg/ESP-Miner/releases/latest) page. DualAxe builds are on the [DualAxe releases](https://github.com/KBTechAndCrypto/DualAxe/releases) page. Maybe you want [instructions](https://github.com/bitaxeorg/ESP-Miner/blob/master/flashing.md) for loading factory images.
 
 # Bitaxetool
 We also have a command line python tool for flashing Bitaxe and updating the config called Bitaxetool 
@@ -165,6 +214,14 @@ curl -X PUT http://YOUR-BITAXE-IP/api/system/pools/1 \
        "stratumV2ChannelType": "extended",
        "stratumV2AuthorityPubkey": "your_base58_sv2_authority_public_key"
      }'
+
+# DualAxe: enable dual-pool mining (Pool A = slot 0, Pool B = slot 1, 90 % / 10 %)
+curl -X PATCH http://YOUR-BITAXE-IP/api/system \
+     -H "Content-Type: application/json" \
+     -d '{"dualPool": 1, "primaryPoolIndex": 0, "secondaryPoolIndex": 1, "poolBalance": 90}'
+
+# DualAxe: per-pool statistics are part of the system info (poolStats[], isDualPoolActive)
+curl http://YOUR-BITAXE-IP/api/system/info
 
 # Stream logs
 websocat ws://YOUR-BITAXE-IP/api/ws
